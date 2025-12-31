@@ -76,6 +76,46 @@ function withSessionHeaders(init?: HeadersInit): Headers {
   return headers;
 }
 
+type SafeFetchError = { code: string; message: string; status?: number };
+type SafeFetchResult<T> =
+  | { ok: true; status: number; data: T | null }
+  | { ok: false; status?: number; error: SafeFetchError };
+
+async function safeFetchJson<T>(input: RequestInfo | URL, init?: RequestInit): Promise<SafeFetchResult<T>> {
+  try {
+    const res = await fetch(input, init);
+    let data: T | null = null;
+    try {
+      const text = await res.text();
+      if (text) {
+        data = JSON.parse(text) as T;
+      }
+    } catch {
+      data = null;
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        error: {
+          code: `http_${res.status}`,
+          message: (data as any)?.error ?? res.statusText ?? "Request failed",
+          status: res.status,
+        },
+      };
+    }
+    return { ok: true, status: res.status, data };
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        code: "network_error",
+        message: err instanceof Error ? err.message : String(err ?? "Network error"),
+      },
+    };
+  }
+}
+
 type RawPollerConfig = {
   poll?: Partial<PollerConfig> | null;
   cycle40?: unknown;
@@ -159,9 +199,16 @@ class ClientPoller {
     // Expecting /api/settings?scope=poller -> { poll: { cycle40, cycle120 } }
     try {
       const headers = withSessionHeaders();
-      const res = await fetch("/api/settings?scope=poller", { cache: "no-store", headers, credentials: "include" });
-      if (!res.ok) return;
-      const payload = (await res.json()) as RawPollerConfig;
+      const res = await safeFetchJson<RawPollerConfig>("/api/settings?scope=poller", {
+        cache: "no-store",
+        headers,
+        credentials: "include",
+      });
+      if (!res.ok) {
+        console.warn("[poller] settings fetch failed", res.error);
+        return;
+      }
+      const payload = res.data as RawPollerConfig;
       const cfg = this.sanitizeConfig(payload);
       this.applyConfigInternal(cfg, /*initial*/ false);
     } catch {
@@ -389,18 +436,21 @@ class ClientPoller {
     this.refreshPromise = (async () => {
       this.setFetching(true);
       try {
-        const res = await fetch(url, {
+        const res = await safeFetchJson<{ ok?: boolean; error?: string }>(url, {
           method: "POST",
           headers,
           credentials: "include",
           body: JSON.stringify({ reason, pollerId: sessionId ?? "client" }),
         });
         if (!res.ok) {
-          throw new Error(`refresh ${res.status} ${res.statusText}`);
+          this.broadcast({ type: "fetch:error", ts: Date.now() });
+          console.warn("[poller] refresh failed", res.error);
+          return;
         }
-        const payload = await res.json().catch(() => ({}));
-        if (payload?.ok === false) {
-          throw new Error(String(payload?.error ?? "refresh failed"));
+        if (res.data?.ok === false) {
+          this.broadcast({ type: "fetch:error", ts: Date.now() });
+          console.warn("[poller] refresh failed", { code: "refresh_error", message: res.data?.error ?? "refresh failed" });
+          return;
         }
         this.broadcast({ type: "fetch:success", ts: Date.now() });
         this.setLastOkTs(Date.now());

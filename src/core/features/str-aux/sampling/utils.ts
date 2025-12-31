@@ -11,12 +11,12 @@ import {
 } from "./types";
 
 export const DEFAULT_SAMPLER_CONFIG: SamplerConfig = {
-  pointIntervalMs: 5_000,
-  cycleDurationMs: 40_000,
+  pointIntervalMs: 10_000,
+  cycleDurationMs: 80_000,
   windows: {
-    "30m": { durationMs: 30 * 60 * 1_000, capacity: 45 },
-    "1h": { durationMs: 60 * 60 * 1_000, capacity: 90 },
-    "3h": { durationMs: 3 * 60 * 60 * 1_000, capacity: 270 },
+    "40m": { durationMs: 40 * 60 * 1_000, capacity: 30 },
+    "1h": { durationMs: 60 * 60 * 1_000, capacity: 45 },
+    "3h": { durationMs: 3 * 60 * 60 * 1_000, capacity: 135 },
   },
 };
 
@@ -94,7 +94,7 @@ export function reduceStatusCounts(marks: SamplingMark[]): Record<SamplingHealth
 }
 
 export function orderedWindowKeys(): SamplingWindowKey[] {
-  return ["30m", "1h", "3h"];
+  return ["40m", "1h", "3h"];
 }
 
 export type SamplingWindowDigest = {

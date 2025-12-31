@@ -9,7 +9,7 @@ import {
 } from "@/core/sources/binance";
 import { computeFM, computeIdhrBinsN } from "@/core/features/str-aux/frame/idhr";
 
-export type WindowKey = "30m" | "1h" | "3h";
+export type WindowKey = "40m" | "1h" | "3h";
 
 export type StrAuxTiming = {
   autoRefreshMs?: number;
@@ -112,7 +112,7 @@ function parseListParam(tokens: string[]): string[] {
 
 export function parseWindow(raw: string | null | undefined): WindowKey {
   const v = (raw ?? "1h").toLowerCase();
-  return v === "30m" || v === "3h" ? (v as WindowKey) : "1h";
+  return v === "40m" || v === "3h" ? (v as WindowKey) : "1h";
 }
 
 export function parseBins(raw: string | null | undefined, dflt = 128): number {
@@ -124,7 +124,7 @@ export function parseBins(raw: string | null | undefined, dflt = 128): number {
 function windowToLimit(win: WindowKey, bins: number): number {
   const base = bins * 2;
   if (win === "3h") return Math.max(360, base);
-  if (win === "30m") return Math.max(120, base);
+  if (win === "40m") return Math.max(120, base);
   return Math.max(180, base);
 }
 

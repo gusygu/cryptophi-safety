@@ -1,9 +1,18 @@
 // src/core/features/str-aux/sampling/store.ts
 import { fetchOrderBook } from "@/core/sources/binance";
+import { DEFAULT_DEPTH } from "@/lib/str-aux/obConstants";
+import { getServerRequestContext } from "@/lib/server/request-context";
+import { MARKER_SAMPLES, WINDOW_MARKERS } from "@/lib/str-aux/types";
 import {
   DEFAULT_SAMPLER_CONFIG,
   SamplingStoreError,
 } from "./utils";
+import {
+  enqueueMarkerPersistence,
+  enqueuePointPersistence,
+  enqueueWindowPersistence,
+  isMarkerGap,
+} from "./persistence";
 import type {
   SamplerConfig,
   SamplingHealthStatus,
@@ -23,6 +32,7 @@ type SymbolState = {
   lastClosedMark: SamplingMark | null;
   history: SamplingPoint[];
   windows: Record<SamplingWindowKey, SamplingMark[]>;
+  lastWindowStart: Record<SamplingWindowKey, number | null>;
 };
 
 const clampStatus = (status: SamplingHealthStatus, target: SamplingHealthStatus): SamplingHealthStatus => {
@@ -30,6 +40,8 @@ const clampStatus = (status: SamplingHealthStatus, target: SamplingHealthStatus)
   if (status === "warn" || target === "warn") return "warn";
   return "ok";
 };
+
+const SAMPLER_DEBUG = process.env.STR_AUX_SAMPLER_DEBUG === "true";
 
 export type CollectResult = {
   point: SamplingPoint | null;
@@ -97,7 +109,7 @@ export class SamplingStore {
     const cycleStatus = this.computeCycleStatus(state, Date.now());
 
     const windows: Record<SamplingWindowKey, SamplingWindowSummary> = {
-      "30m": this.buildWindowSummary("30m", state),
+      "40m": this.buildWindowSummary("40m", state),
       "1h": this.buildWindowSummary("1h", state),
       "3h": this.buildWindowSummary("3h", state),
     };
@@ -136,10 +148,11 @@ export class SamplingStore {
       lastClosedMark: null,
       history: [],
       windows: {
-        "30m": [],
+        "40m": [],
         "1h": [],
         "3h": [],
       },
+      lastWindowStart: { "40m": null, "1h": null, "3h": null },
     };
     this.states.set(symbol, init);
     return init;
@@ -147,28 +160,18 @@ export class SamplingStore {
 
   private async fetchPoint(symbol: string): Promise<SamplingPoint | null> {
     try {
-      const ob = await fetchOrderBook(symbol, 50);
+      const ob = await fetchOrderBook(symbol, DEFAULT_DEPTH);
       if (!(ob.mid > 0)) return null;
-      const ts = ob.ts ?? Date.now();
-      const bestBid = Number.isFinite(ob.bestBid) ? ob.bestBid : ob.mid;
-      const bestAsk = Number.isFinite(ob.bestAsk) ? ob.bestAsk : ob.mid;
-      const spread = Number.isFinite(bestBid) && Number.isFinite(bestAsk) ? Math.abs(bestAsk - bestBid) : 0;
-      const bucketStart = this.bucketStart(ts);
-      const bucketEnd = bucketStart + this.config.pointIntervalMs;
-      const book = mapDepthSnapshot(ob.depth);
-      return {
+      return buildSamplingPointFromSnapshot({
         symbol,
-        ts,
+        ts: ob.ts ?? Date.now(),
+        depth: ob.depth,
         mid: ob.mid,
-        bestBid,
-        bestAsk,
-        spread,
+        bestBid: Number.isFinite(ob.bestBid) ? ob.bestBid : ob.mid,
+        bestAsk: Number.isFinite(ob.bestAsk) ? ob.bestAsk : ob.mid,
         bidVolume: Number.isFinite(ob.bidVol) ? ob.bidVol : 0,
         askVolume: Number.isFinite(ob.askVol) ? ob.askVol : 0,
-        bucketStart,
-        bucketEnd,
-        book,
-      };
+      }, this.config);
     } catch (err) {
       if (err instanceof SamplingStoreError) throw err;
       return null;
@@ -185,6 +188,14 @@ export class SamplingStore {
     state.lastPoint = point;
     state.history.push(point);
     this.pruneHistory(state);
+    enqueuePointPersistence(point);
+    console.info("[str-aux sampler] point created", {
+      badge: resolveSamplingBadge(),
+      symbol,
+      ts: point.ts,
+      bids: point.book?.bids?.length ?? 0,
+      asks: point.book?.asks?.length ?? 0,
+    });
 
     if (!state.currentPoints.length) {
       state.currentPoints = [point];
@@ -307,11 +318,31 @@ export class SamplingStore {
   }
 
   private storeMark(state: SymbolState, mark: SamplingMark) {
+    if (mark.pointsCount >= MARKER_SAMPLES) {
+      enqueueMarkerPersistence(mark.symbol, mark);
+      console.info("[str-aux sampler] marker complete", {
+        badge: resolveSamplingBadge(),
+        symbol: mark.symbol,
+        startedAt: mark.startedAt,
+        closedAt: mark.closedAt,
+        pointsCount: mark.pointsCount,
+      });
+    }
     for (const key of Object.keys(this.config.windows) as SamplingWindowKey[]) {
       const window = state.windows[key];
       window.push(mark);
       const cap = this.config.windows[key]?.capacity ?? window.length;
       while (window.length > cap) window.shift();
+      this.maybePersistWindow(state, key);
+      if (SAMPLER_DEBUG) {
+        console.log("[str-aux sampler] marker flushed", {
+          badge: resolveSamplingBadge(),
+          symbol: mark.symbol,
+          windowKey: key,
+          size: window.length,
+          capacity: cap,
+        });
+      }
     }
   }
 
@@ -366,6 +397,44 @@ export class SamplingStore {
       statusCounts: counts,
     };
   }
+
+  private maybePersistWindow(state: SymbolState, key: SamplingWindowKey) {
+    const window = state.windows[key];
+    const cap = this.config.windows[key]?.capacity ?? WINDOW_MARKERS;
+    if (window.length < cap) return;
+    if (window.length !== cap) return;
+    const fullMarks = window.filter((mark) => mark.pointsCount >= MARKER_SAMPLES);
+    if (fullMarks.length !== window.length) return;
+
+    const ordered = [...window].sort((a, b) => a.startedAt - b.startedAt);
+    for (let i = 1; i < ordered.length; i += 1) {
+      if (isMarkerGap(ordered[i - 1], ordered[i])) {
+        return;
+      }
+    }
+
+    const windowStart = ordered[0]?.startedAt ?? null;
+    const windowEnd = ordered[ordered.length - 1]?.closedAt ?? null;
+    if (windowStart == null || windowEnd == null) return;
+    if (state.lastWindowStart[key] === windowStart) return;
+
+    enqueueWindowPersistence({
+      symbol: ordered[0].symbol,
+      windowKey: key,
+      windowStartMs: windowStart,
+      windowEndMs: windowEnd,
+      markers: ordered,
+    });
+    state.lastWindowStart[key] = windowStart;
+    console.info("[str-aux sampler] window complete", {
+      badge: resolveSamplingBadge(),
+      symbol: ordered[0].symbol,
+      windowKey: key,
+      windowStart,
+      windowEnd,
+      markers: ordered.length,
+    });
+  }
 }
 
 declare global {
@@ -380,10 +449,45 @@ export function getSamplingStore(config?: SamplerConfig): SamplingStore {
   return (globalThis as any).__STR_AUX_SAMPLING_STORE__!;
 }
 
-function mapDepthSnapshot(depth: any): OrderBookSnapshot {
+export function buildSamplingPointFromSnapshot(
+  input: {
+    symbol: string;
+    ts: number;
+    depth: { bids: any[]; asks: any[] };
+    mid: number;
+    bestBid: number;
+    bestAsk: number;
+    bidVolume: number;
+    askVolume: number;
+  },
+  config: SamplerConfig,
+): SamplingPoint {
+  const bucketStart = Math.floor(input.ts / config.pointIntervalMs) * config.pointIntervalMs;
+  const bucketEnd = bucketStart + config.pointIntervalMs;
+  const book = mapDepthSnapshot(input.depth, DEFAULT_DEPTH);
+  const spread = Number.isFinite(input.bestBid) && Number.isFinite(input.bestAsk)
+    ? Math.abs(input.bestAsk - input.bestBid)
+    : 0;
+  return {
+    symbol: input.symbol,
+    ts: bucketEnd,
+    mid: input.mid,
+    bestBid: input.bestBid,
+    bestAsk: input.bestAsk,
+    spread,
+    bidVolume: input.bidVolume,
+    askVolume: input.askVolume,
+    bucketStart,
+    bucketEnd,
+    book,
+  };
+}
+
+function mapDepthSnapshot(depth: any, limit: number): OrderBookSnapshot {
   const mapLevels = (levels?: any[]): OrderBookLevel[] => {
     if (!Array.isArray(levels)) return [];
     return levels
+      .slice(0, limit)
       .map((row) => {
         const price = Number(row?.[0]);
         const qty = Number(row?.[1]);
@@ -397,4 +501,11 @@ function mapDepthSnapshot(depth: any): OrderBookSnapshot {
     bids: mapLevels(depth?.bids),
     asks: mapLevels(depth?.asks),
   };
+}
+
+function resolveSamplingBadge(): string {
+  const override = String(process.env.STR_AUX_SAMPLER_BADGE ?? "").trim();
+  if (override) return override;
+  const ctx = getServerRequestContext();
+  return ctx?.sessionId ?? "global";
 }

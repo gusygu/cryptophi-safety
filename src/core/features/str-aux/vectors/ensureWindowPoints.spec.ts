@@ -37,7 +37,7 @@ describe("ensureWindowPoints", () => {
     const store = new SamplingStore(DEFAULT_SAMPLER_CONFIG);
     let idx = 0;
 
-    const raw = await ensureWindowPoints(store, SYMBOL, "30m", 256, {
+    const raw = await ensureWindowPoints(store, SYMBOL, "40m", 256, {
       pointFactory: () => makePoint(idx++),
       sleepMsOverride: 0,
       maxCycles: 80,
@@ -54,7 +54,7 @@ describe("ensureWindowPoints", () => {
     }
 
     const spy = vi.spyOn(store, "collect");
-    const raw = await ensureWindowPoints(store, SYMBOL, "30m", 64, {
+    const raw = await ensureWindowPoints(store, SYMBOL, "40m", 64, {
       pointFactory: () => makePoint(9999),
       sleepMsOverride: 0,
     });

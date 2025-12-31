@@ -1,47 +1,91 @@
 // src/scripts/jobs/str-aux-runner.ts
-// Simple loop that runs the STR-AUX sampling + vector pipeline on an interval.
+// STR-AUX worker: full-depth sampling (L=10) with 10s points, 80s markers, 40m windows.
 
-import { runStrAuxTick } from "@/core/features/str-aux/runner";
-import { loadSettings } from "@/core/settings";
-import type { PipelineSettings, PollTick } from "@/core/pipelines/types";
+import "dotenv/config";
+import { fetchOrderBook } from "@/core/sources/binance";
+import { getAuxCoins } from "@/core/features/str-aux/context";
+import { DEFAULT_DEPTH } from "@/lib/str-aux/obConstants";
+import { buildSamplingPointFromSnapshot, getSamplingStore } from "@/core/features/str-aux/sampling/store";
+import { DEFAULT_SAMPLER_CONFIG } from "@/core/features/str-aux/sampling/utils";
+import { startPersistenceLoop } from "@/core/features/str-aux/sampling/persistence";
 
-const INTERVAL_MS = Math.max(
-  5_000,
-  Number(process.env.STR_AUX_RUNNER_INTERVAL_MS ?? 40_000),
-);
+const POINT_INTERVAL_MS = DEFAULT_SAMPLER_CONFIG.pointIntervalMs;
+const DEPTH_L = DEFAULT_DEPTH;
 const SESSION_ID = process.env.STR_AUX_RUNNER_SESSION_ID ?? "str-aux-runner";
 
-// --- NEW: graceful shutdown flag
 let shouldStop = false;
+const loggedDepthShort = new Set<string>();
 
-async function runOnce(settings: PipelineSettings) {
+async function fetchSymbols(): Promise<string[]> {
+  const coins = await getAuxCoins();
+  const bases = coins.map((c) => c.toUpperCase()).filter((c) => c !== "USDT");
+  return bases.map((c) => `${c}USDT`);
+}
+
+async function sampleSymbol(symbol: string) {
+  const snapshot = await fetchOrderBook(symbol, 10);
+  const bids = snapshot?.depth?.bids ?? [];
+  const asks = snapshot?.depth?.asks ?? [];
+  if (bids.length < DEPTH_L || asks.length < DEPTH_L) {
+    if (!loggedDepthShort.has(symbol)) {
+      loggedDepthShort.add(symbol);
+      console.warn(
+        `[str-aux-runner] depth too shallow for ${symbol}: bids=${bids.length} asks=${asks.length}`
+      );
+    }
+    return;
+  }
+  const store = getSamplingStore(DEFAULT_SAMPLER_CONFIG);
+  const point = buildSamplingPointFromSnapshot(
+    {
+      symbol,
+      ts: snapshot.ts ?? Date.now(),
+      depth: { bids, asks },
+      mid: snapshot.mid,
+      bestBid: snapshot.bestBid,
+      bestAsk: snapshot.bestAsk,
+      bidVolume: snapshot.bidVol,
+      askVolume: snapshot.askVol,
+    },
+    store.config,
+  );
+  await store.collect(symbol, { force: true, point });
+}
+
+async function runOnce() {
+  const symbols = await fetchSymbols();
+  if (!symbols.length) return;
+  await Promise.all(
+    symbols.map(async (symbol) => {
+      try {
+        await sampleSymbol(symbol);
+      } catch (err) {
+        console.warn("[str-aux-runner] sample failed", symbol, err);
+      }
+    })
+  );
+}
+
+function nextTickDelay(): number {
   const now = Date.now();
-  const tick: PollTick = {
-    cycleTs: now,
-    periodMs: INTERVAL_MS,
-    scale: "sampling",
-    appSessionId: SESSION_ID,
-  };
-  await runStrAuxTick(settings, tick);
+  const next = Math.floor(now / POINT_INTERVAL_MS) * POINT_INTERVAL_MS + POINT_INTERVAL_MS;
+  return Math.max(250, next - now);
 }
 
 async function main() {
   console.log(
-    `[str-aux-runner] booting with interval=${INTERVAL_MS}ms session=${SESSION_ID}`,
+    `[str-aux-runner] booting with interval=${POINT_INTERVAL_MS}ms session=${SESSION_ID}`,
   );
+  process.env.STR_AUX_SAMPLER_BADGE = SESSION_ID;
+  startPersistenceLoop();
 
   while (!shouldStop) {
-    const loopStarted = Date.now();
     try {
-      const settings = await loadSettings();
-      await runOnce(settings);
+      await runOnce();
     } catch (err) {
       console.error("[str-aux-runner] tick failed:", err);
     }
-
-    const elapsed = Date.now() - loopStarted;
-    const waitFor = Math.max(1_000, INTERVAL_MS - elapsed);
-    await new Promise((resolve) => setTimeout(resolve, waitFor));
+    await new Promise((resolve) => setTimeout(resolve, nextTickDelay()));
   }
 
   console.log("[str-aux-runner] stopped");

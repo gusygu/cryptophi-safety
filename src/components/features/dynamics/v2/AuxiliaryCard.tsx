@@ -231,7 +231,7 @@ export default function AuxiliaryCard({
         const badgePrefix = encodeURIComponent(badge || "global");
         const statsUrl = new URL(`/api/${badgePrefix}/str-aux/stats`, window.location.origin);
         statsUrl.searchParams.set("symbols", symbol);
-        statsUrl.searchParams.set("window", "30m");
+        statsUrl.searchParams.set("window", "40m");
         statsUrl.searchParams.set("bins", "128");
 
         const payload = await safeJsonFetch<{

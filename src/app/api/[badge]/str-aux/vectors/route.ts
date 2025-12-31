@@ -49,6 +49,12 @@ import {
   minSamplesTarget,
 } from "@/core/features/str-aux/vectors/ensureWindowPoints";
 import { getEffectiveSettings } from "@/lib/settings/server";
+import {
+  evaluateStrAuxGating,
+  readyGatingDecision,
+  summarizeGatingDecisions,
+  type StrAuxGatingDecision,
+} from "@/core/features/str-aux/gating";
 
 // ---- (Optional) Pairs Index resolver (uncomment & set real path if desired)
 // import { resolveSymbolSelection } from "@/lib/markets/symbol-selection"; // TODO: adjust path
@@ -318,21 +324,6 @@ function toVectorRow(
   };
 }
 
-/** Drive the SamplingStore enough to populate a window, if requested. */
-async function driveSampling(symbols: string[], opts: {
-  window: SamplingWindowKey; cycles: number; force?: boolean;
-}) {
-  const store = getSamplingStore(DEFAULT_SAMPLER_CONFIG);
-  // Collect a few cycles to ensure at least one closed mark (optional)
-  const n = Math.max(0, Math.min(opts.cycles ?? 0, 50));
-  for (let k = 0; k < n; k++) {
-    await Promise.all(symbols.map(sym => store.collect(sym, { force: !!opts.force })));
-    // tiny stagger helps avoid rate limits on some sources
-    if (n > 1) await new Promise(r => setTimeout(r, 50));
-  }
-  return store;
-}
-
 type SamplingLogEntry = {
   symbol: string;
   windowLabel: SamplingWindowKey;
@@ -443,8 +434,8 @@ async function persistCycleAudit(params: {
 /** Pick the window key from query/body safely. */
 function pickWindowKey(value?: string | null): SamplingWindowKey {
   const v = String(value ?? "").toLowerCase();
-  const keys = orderedWindowKeys(); // ["30m","1h","3h"]
-  return (keys.includes(v as SamplingWindowKey) ? (v as SamplingWindowKey) : "30m");
+  const keys = orderedWindowKeys(); // ["40m","1h","3h"]
+  return (keys.includes(v as SamplingWindowKey) ? (v as SamplingWindowKey) : "40m");
 }
 
 // =============================================================================
@@ -477,7 +468,7 @@ export async function GET(
     }
     ensureSamplingRuntime();
 
-    const windowKey = pickWindowKey(url.searchParams.get("window") ?? "30m");
+    const windowKey = pickWindowKey(url.searchParams.get("window") ?? "40m");
     const bins = qInt(url, "bins", 256);
     const scale = qFloat(url, "scale", 100);
     const tWin = qInt(url, "tendencyWin", 30);
@@ -486,8 +477,6 @@ export async function GET(
         ? "stdev"
         : "mad";
     const swapAlpha = qFloat(url, "swapAlpha", 1.2);
-    const sampleCycles = qInt(url, "cycles", 0);
-    const force = (url.searchParams.get("force") ?? "").toLowerCase() === "true";
     const vectorCfg: VectorComputationConfig = {
       bins,
       scale,
@@ -496,15 +485,57 @@ export async function GET(
       swapAlpha,
     };
 
-    const defaultCycles = Number.isFinite(sampleCycles) ? sampleCycles : 0;
-    const store = await driveSampling(symbols, { window: windowKey, cycles: defaultCycles, force });
+    const store = getSamplingStore(DEFAULT_SAMPLER_CONFIG);
 
     const vectors: VectorRow[] = [];
     const errors: VectorError[] = [];
     const samplingLogs: SamplingLogEntry[] = [];
+    const gatingBySymbol: Record<string, StrAuxGatingDecision> = {};
+
+    for (const sym of symbols) {
+      gatingBySymbol[sym] = evaluateStrAuxGating({ sampler: store, symbol: sym, window: windowKey });
+    }
+    const gating = summarizeGatingDecisions(Object.values(gatingBySymbol));
+    console.info("[str-aux/vectors] gating", {
+      window: windowKey,
+      state: gating.state,
+      reason: gating.reason,
+      counts: gating.counts,
+      windowMinutes: gating.coverage.windowMinutes,
+      expectedMinutes: gating.coverage.expectedMinutes,
+    });
+
+    if (gating.state !== "ready") {
+      return NextResponse.json(
+        {
+          ok: true,
+          gating,
+          gatingBySymbol,
+          data: null,
+          ts: Date.now(),
+          window: windowKey,
+          bins,
+          symbols,
+          vectors,
+          diag: null,
+          errors,
+        },
+        { headers: { "Cache-Control": "no-store, max-age=0" } },
+      );
+    }
 
     for (const sym of symbols) {
       try {
+        const symGating = gatingBySymbol[sym];
+        if (symGating?.state !== "ready") {
+          const message = `not_ready:${symGating?.reason ?? "unknown"}`;
+          errors.push({ symbol: sym, error: message });
+          samplingLogs.push(buildSamplingLogEntry(store, sym, windowKey, { error: message }));
+          vectors.push(
+            toVectorRow(sym, neutralSummary(vectorCfg.bins, vectorCfg.scale), windowKey, vectorCfg),
+          );
+          continue;
+        }
         const csv = url.searchParams.get(`series_${sym}`);
         let points: VectorPoint[] = parseSeriesCSV(csv);
 
@@ -590,6 +621,18 @@ export async function GET(
     return NextResponse.json(
       {
         ok: true,
+        gating,
+        gatingBySymbol,
+        data: {
+          ok: true,
+          ts: Date.now(),
+          window: windowKey,
+          bins,
+          symbols,
+          vectors,
+          diag,
+          errors,
+        },
         ts: Date.now(),
         window: windowKey,
         bins,
@@ -612,7 +655,15 @@ export async function GET(
       { headers: { "Cache-Control": "no-store, max-age=0" } },
     );
   } catch (err: any) {
-    return NextResponse.json({ ok: false, error: String(err?.message ?? err) }, { status: 500 });
+    console.error("str-aux vectors failed", err);
+    return NextResponse.json(
+      {
+        error: err?.message ?? String(err),
+        where: "GET /api/[badge]/str-aux/vectors",
+        stack: process.env.NODE_ENV === "development" ? err?.stack : undefined,
+      },
+      { status: 500 },
+    );
   }
 }
 
@@ -630,7 +681,7 @@ export async function GET(
 // B) Drive sampling (no points_map):
 // {
 //   "symbols": ["BTCUSDT","ETHUSDT"], // optional; will pull from market/pairs if omitted
-//   "window": "30m", "bins": 128, "scale": 100, "tendencyWindow": 30, "tendencyNorm": "mad", "swapAlpha": 1.2,
+//   "window": "40m", "bins": 128, "scale": 100, "tendencyWindow": 30, "tendencyNorm": "mad", "swapAlpha": 1.2,
 //   "cycles": 4, "force": true
 // }
 // =============================================================================
@@ -683,7 +734,7 @@ export async function POST(
       );
     }
 
-    const windowKey = pickWindowKey(b?.window ?? "30m");
+    const windowKey = pickWindowKey(b?.window ?? "40m");
     const bins: number = Number.isFinite(b?.bins) ? Math.max(1, Math.floor(b.bins)) : 256;
     const scale: number = Number.isFinite(b?.scale) ? Number(b.scale) : 100;
     const tWin: number = Number.isFinite(b?.tendencyWindow) ? Math.max(3, Math.floor(b.tendencyWindow)) : 30;
@@ -693,6 +744,7 @@ export async function POST(
     const vectors: VectorRow[] = [];
     const errors: VectorError[] = [];
     const samplingLogs: SamplingLogEntry[] = [];
+    const gatingBySymbol: Record<string, StrAuxGatingDecision> = {};
     const vectorCfg: VectorComputationConfig = {
       bins,
       scale,
@@ -703,6 +755,7 @@ export async function POST(
 
     // Path A: explicit points_map
     if (b?.points_map && typeof b.points_map === "object") {
+      const gating = readyGatingDecision();
       for (const sym of symbols) {
         try {
           const points = Array.isArray(b.points_map[sym]) ? b.points_map[sym] : [];
@@ -736,18 +789,66 @@ export async function POST(
         samplingLogs,
       });
       return NextResponse.json(
-        { ok: true, ts: Date.now(), window: windowKey, bins, symbols, vectors, errors },
+        {
+          ok: true,
+          gating,
+          gatingBySymbol,
+          data: { ok: true, ts: Date.now(), window: windowKey, bins, symbols, vectors, errors },
+          ts: Date.now(),
+          window: windowKey,
+          bins,
+          symbols,
+          vectors,
+          errors,
+        },
         { headers: { "Cache-Control": "no-store, max-age=0" } },
       );
     }
 
     // Path B: sample via SamplingStore (drive a few cycles if requested)
-    const cycles: number = Number.isFinite(b?.cycles) ? Math.max(0, Math.floor(b.cycles)) : 0;
-    const force: boolean = Boolean(b?.force);
+    const store = getSamplingStore(DEFAULT_SAMPLER_CONFIG);
+    for (const sym of symbols) {
+      gatingBySymbol[sym] = evaluateStrAuxGating({ sampler: store, symbol: sym, window: windowKey });
+    }
+    const gating = summarizeGatingDecisions(Object.values(gatingBySymbol));
+    console.info("[str-aux/vectors] gating", {
+      window: windowKey,
+      state: gating.state,
+      reason: gating.reason,
+      counts: gating.counts,
+      windowMinutes: gating.coverage.windowMinutes,
+      expectedMinutes: gating.coverage.expectedMinutes,
+    });
 
-    const store = await driveSampling(symbols, { window: windowKey, cycles, force });
+    if (gating.state !== "ready") {
+      return NextResponse.json(
+        {
+          ok: true,
+          gating,
+          gatingBySymbol,
+          data: null,
+          ts: Date.now(),
+          window: windowKey,
+          bins,
+          symbols,
+          vectors,
+          errors,
+        },
+        { headers: { "Cache-Control": "no-store, max-age=0" } },
+      );
+    }
     for (const sym of symbols) {
       try {
+        const symGating = gatingBySymbol[sym];
+        if (symGating?.state !== "ready") {
+          const message = `not_ready:${symGating?.reason ?? "unknown"}`;
+          errors.push({ symbol: sym, error: message });
+          samplingLogs.push(buildSamplingLogEntry(store, sym, windowKey, { error: message }));
+          vectors.push(
+            toVectorRow(sym, neutralSummary(vectorCfg.bins, vectorCfg.scale), windowKey, vectorCfg),
+          );
+          continue;
+        }
         const raw: SamplingPoint[] = await ensureWindowPoints(store, sym, windowKey, bins);
         const points: VectorPoint[] = toVectorPoints(raw);
         const summary = computeSummary(points, vectorCfg);
@@ -790,10 +891,29 @@ export async function POST(
     });
 
     return NextResponse.json(
-      { ok: true, ts: Date.now(), window: windowKey, bins, symbols, vectors, errors },
+      {
+        ok: true,
+        gating,
+        gatingBySymbol,
+        data: { ok: true, ts: Date.now(), window: windowKey, bins, symbols, vectors, errors },
+        ts: Date.now(),
+        window: windowKey,
+        bins,
+        symbols,
+        vectors,
+        errors,
+      },
       { headers: { "Cache-Control": "no-store, max-age=0" } },
     );
   } catch (err: any) {
-    return NextResponse.json({ ok: false, error: String(err?.message ?? err) }, { status: 500 });
+    console.error("str-aux vectors failed", err);
+    return NextResponse.json(
+      {
+        error: err?.message ?? String(err),
+        where: "POST /api/[badge]/str-aux/vectors",
+        stack: process.env.NODE_ENV === "development" ? err?.stack : undefined,
+      },
+      { status: 500 },
+    );
   }
 }

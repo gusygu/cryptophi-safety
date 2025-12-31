@@ -1145,6 +1145,7 @@ const BASE_STEP: Step = {
     "27_snapshot.sql",
     "28_mgmt.sql",
     "29_profile.sql",
+    "30_exchange_credentials.sql",
     "30_snapshot_stamps.sql",
     "31_wallet.sql",
     "99_security.sql",

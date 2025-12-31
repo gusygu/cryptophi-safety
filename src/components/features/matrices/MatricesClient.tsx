@@ -57,9 +57,9 @@ const DEFAULT_POLL_INTERVAL_MS = 80_000;
 const FREEZE_DELTA_EPS = 1e-10;
 const ZERO_FLOOR_DECIMAL = 1e-9;
 const ZERO_FLOOR_PERCENT = 1e-7;
-const WINDOW_TO_MS: Record<"15m" | "30m" | "1h", number> = {
+const WINDOW_TO_MS: Record<"15m" | "40m" | "1h", number> = {
   "15m": 15 * 60 * 1000,
-  "30m": 30 * 60 * 1000,
+  "40m": 40 * 60 * 1000,
   "1h": 60 * 60 * 1000,
 };
 
@@ -710,23 +710,32 @@ export default function MatricesClient({ badge: badgeProp }: MatricesClientProps
   const [freezeVersion, setFreezeVersion] = useState(0);
   const [previewSet, setPreviewSet] = useState<Set<string>>(new Set());
   const { data: settings } = useSettings();
+  const aliveRef = useRef(true);
+  const settingsRef = useRef(settings);
+  const fetchLatestRef = useRef<(signal?: AbortSignal) => Promise<void>>(async () => {});
+  const inflightRef = useRef<AbortController | null>(null);
 
   const badgeFromRoute = useMemo(() => {
     const raw = params?.badge;
     return raw ? String(raw) : undefined;
   }, [params]);
 
-  const fetchLatest = useCallback(async () => {
+  const fetchLatest = useCallback(async (signal?: AbortSignal) => {
+    if (!aliveRef.current) return;
     setLoading(true);
     setError(null);
     try {
       const badge = (badgeProp ?? badgeFromRoute ?? getBrowserBadge() ?? "").trim();
       if (!badge) throw new Error("badge_required");
-      const res = await fetch(`/api/${encodeURIComponent(badge)}/matrices/latest`, { cache: "no-store" });
+      const res = await fetch(`/api/${encodeURIComponent(badge)}/matrices/latest`, {
+        cache: "no-store",
+        signal,
+      });
       if (!res.ok) {
         throw new Error(`Request failed with status ${res.status}`);
       }
       const json = (await res.json()) as MatricesLatestResponse;
+      if (!aliveRef.current || signal?.aborted) return;
       setPayload(json);
       if (!json?.ok && !json?.error) {
         setError("Latest matrices payload is not ok");
@@ -735,29 +744,83 @@ export default function MatricesClient({ badge: badgeProp }: MatricesClientProps
         setError(json.error);
       }
     } catch (err: any) {
+      if (signal?.aborted || !aliveRef.current) return;
       console.error("[matrices] latest fetch failed", err);
       setPayload(null);
       setError(String(err?.message ?? err ?? "Unknown error"));
     } finally {
+      if (!aliveRef.current || signal?.aborted) return;
       setLoading(false);
     }
   }, [badgeProp, badgeFromRoute]);
 
   useEffect(() => {
-    fetchLatest();
-  }, [fetchLatest]);
-
-  const autoRefreshEnabled = settings?.timing?.autoRefresh ?? true;
-  const pollMs = useMemo(() => {
-    const ms = Number(settings?.timing?.autoRefreshMs ?? DEFAULT_POLL_INTERVAL_MS);
-    return Number.isFinite(ms) ? Math.max(1_000, ms) : DEFAULT_POLL_INTERVAL_MS;
-  }, [settings?.timing?.autoRefreshMs]);
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
-    if (!autoRefreshEnabled) return;
-    const id = setInterval(fetchLatest, pollMs);
-    return () => clearInterval(id);
-  }, [autoRefreshEnabled, pollMs, fetchLatest]);
+    settingsRef.current = settings;
+  }, [settings]);
+
+  useEffect(() => {
+    fetchLatestRef.current = fetchLatest;
+  }, [fetchLatest]);
+
+  const pollerEnabled = Boolean((settings as any)?.poller?.enabled ?? settings?.timing?.autoRefresh ?? true);
+  const pollerIntervalMs = useMemo(() => {
+    const ms = Number(
+      (settings as any)?.poller?.intervalMs ?? settings?.timing?.autoRefreshMs ?? DEFAULT_POLL_INTERVAL_MS
+    );
+    return Number.isFinite(ms) ? Math.max(1_000, ms) : DEFAULT_POLL_INTERVAL_MS;
+  }, [settings?.timing?.autoRefreshMs, (settings as any)?.poller?.intervalMs]);
+  const pollerMode = (settings as any)?.poller?.mode;
+
+  useEffect(() => {
+    let timerId: ReturnType<typeof setInterval> | null = null;
+
+    const log = (msg: string) => {
+      if ((settingsRef.current as any)?.poller?.debug) {
+        console.info(msg);
+      }
+    };
+
+    const tick = () => {
+      if (inflightRef.current) {
+        log("[poller] abort");
+        inflightRef.current.abort();
+      }
+      const controller = new AbortController();
+      inflightRef.current = controller;
+      const startedAt = performance.now();
+      void fetchLatestRef.current(controller.signal).finally(() => {
+        if (controller.signal.aborted) return;
+        const durationMs = Math.round(performance.now() - startedAt);
+        log(`[poller] tick ${durationMs}ms`);
+      });
+    };
+
+    if (pollerEnabled) {
+      log(`[poller] start interval=${pollerIntervalMs}ms`);
+      tick();
+      timerId = window.setInterval(tick, pollerIntervalMs);
+    } else {
+      log("[poller] stop");
+    }
+
+    return () => {
+      if (timerId != null) window.clearInterval(timerId);
+      timerId = null;
+      if (inflightRef.current) {
+        log("[poller] abort");
+        inflightRef.current.abort();
+        inflightRef.current = null;
+      }
+      log("[poller] stop");
+    };
+  }, [pollerEnabled, pollerIntervalMs, pollerMode]);
 
   useEffect(() => {
     if (!payload?.ok) return;

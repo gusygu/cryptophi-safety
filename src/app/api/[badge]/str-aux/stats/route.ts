@@ -1,89 +1,50 @@
-// src/app/api/str-aux/stats/route.ts
-import { NextResponse } from 'next/server';
-import { resolveBadgeRequestContext } from '@/app/(server)/auth/session';
+import { NextResponse } from "next/server";
+import { resolveBadgeRequestContext } from "@/app/(server)/auth/session";
+import { setRequestContext } from "@/lib/server/request-context";
+import { resolveSymbolSelection } from "@/core/features/str-aux/symbols";
+import { getEffectiveSettings } from "@/lib/settings/server";
+import { withDbContext } from "@/core/db/pool_server";
+import {
+  getSamplingStore,
+  type SamplingMark,
+  type SamplingWindowKey,
+} from "@/core/features/str-aux/sampling";
+import { ensureSamplingRuntime } from "@/core/features/str-aux/sampling/runtime";
+import { buildPriceAxis, accumulateDensities } from "@/lib/str-aux/binning";
+import { STR_AUX_PARAMS } from "@/lib/str-aux/params";
+import {
+  ampInternal,
+  clamp,
+  disruptionFromReturns,
+  efficiencyFromDensity,
+  emaLast,
+  inertiaFromReturns,
+  mad,
+  regimeEnergy,
+  robustSigma,
+  weightedFracFlips,
+  zAbsFromReturns,
+} from "@/lib/str-aux/metrics";
+import {
+  computePopulationWeights,
+  mapSuperBinsToSubBins,
+  selectTopSuperBins,
+} from "@/lib/str-aux/population";
+import { computeIdhrBins } from "@/core/features/str-aux/frame/idhr";
+import type { Individual } from "@/lib/str-aux/types";
+import type { StrAuxStatsResponse, StrAuxSymbolStats } from "@/core/features/str-aux/types";
+import {
+  evaluateStrAuxGating,
+  summarizeGatingDecisions,
+  type StrAuxGatingDecision,
+} from "@/core/features/str-aux/gating";
 
-export const runtime = 'nodejs';
-export const dynamic = 'force-dynamic';
+const BINS = 256;
+const CACHE_HEADERS = { "cache-control": "no-store" };
+const EPS = 1e-12;
 
-import { computeSampledMetricsForSymbol, type SampledMetricsResult } from '@/core/features/str-aux/calc/panel';
-import { applyGfmShiftAndStreams, type ShiftWindowState, type StreamsState } from '@/core/features/str-aux/frame/analytics';
-import type { SamplingWindowKey } from '@/core/features/str-aux/sampling';
-import type { StatsOptions } from '@/core/features/str-aux/calc/stats';
-import { resolveSymbolSelection } from '@/core/features/str-aux/symbols';
-import { getEffectiveSettings } from '@/lib/settings/server';
-import { withDbContext } from '@/core/db/pool_server';
-
-type WindowKey = SamplingWindowKey;
-
-function parseWindow(s: string | null | undefined): WindowKey {
-  const v = (s ?? '30m').toLowerCase();
-  return (v === '30m' || v === '1h' || v === '3h') ? (v as WindowKey) : '30m';
-}
-function parseBinsParam(s: string | null | undefined, dflt = 128) {
-  const n = Number(s ?? dflt);
-  return Number.isFinite(n) && n > 0 ? Math.min(2048, Math.floor(n)) : dflt;
-}
-
-async function fetchTicker24h(symbol: string) {
-  const r = await fetch(`https://api.binance.com/api/v3/ticker/24hr?symbol=${symbol}`, { cache: 'no-store' });
-  if (!r.ok) return { price: NaN, pct24h: NaN };
-  const j = await r.json() as any;
-  const price = Number(j.lastPrice ?? j.weightedAvgPrice ?? NaN);
-  const pct24h = Number(j.priceChangePercent ?? NaN);
-  return { price, pct24h };
-}
-
-function pctDrv(prev: number, cur: number): number { return 100 * ((cur / prev) - 1); }
-
-function disruptionFromCounts(counts: number[]): number | null {
-  if (!Array.isArray(counts) || counts.length === 0) return null;
-  let total = 0;
-  for (let i = 1; i < counts.length; i++) {
-    total += Math.abs((Number(counts[i]) || 0) - (Number(counts[i - 1]) || 0));
-  }
-  return counts.length ? total / counts.length : null;
-}
-
-type ShiftStore = {
-  refGfm01: number;
-  window: ShiftWindowState;
-  streams: StreamsState;
-  uiEpoch: number;
-  shifts: number;
-};
-declare global { var __STR_AUX_SHIFT__: Map<string, ShiftStore> | undefined; }
-const SHIFT: Map<string, ShiftStore> = (globalThis as any).__STR_AUX_SHIFT__ ?? new Map();
-(globalThis as any).__STR_AUX_SHIFT__ = SHIFT;
-const shiftKey = (sess: string, sym: string) => `${sess}:${sym}`;
-function getShiftState(appSessionId: string, symbol: string): ShiftStore {
-  const key = shiftKey(appSessionId, symbol);
-  const cur = SHIFT.get(key);
-  if (cur) {
-    if (!cur.streams) cur.streams = { maxStamps: 64 };
-    return cur;
-  }
-  const init: ShiftStore = {
-    refGfm01: 0.5,
-    window: { exceed: [], shifts: 0 },
-    streams: { maxStamps: 64 },
-    uiEpoch: 0,
-    shifts: 0,
-  };
-  SHIFT.set(key, init);
-  return init;
-}
-
-const toNullable = (value: unknown): number | null =>
-  Number.isFinite(value as number) ? (value as number) : null;
-
-type StreamScalar = { prev: number | null; cur: number | null; greatest: number | null };
-const updateStreamScalar = (row: StreamScalar | undefined, next: number | null): StreamScalar | undefined => {
-  if (next === null || !Number.isFinite(next)) return row;
-  const prevCur = Number.isFinite(row?.cur ?? NaN) ? row!.cur! : null;
-  const prevGreatest = Number.isFinite(row?.greatest ?? NaN) ? Math.abs(row!.greatest!) : 0;
-  const greatest = Math.max(prevGreatest, Math.abs(next));
-  return { prev: prevCur, cur: next, greatest: greatest > 0 ? greatest : null };
-};
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
 export async function GET(
   req: Request,
@@ -93,301 +54,520 @@ export async function GET(
     typeof (context as any)?.params?.then === "function"
       ? await (context as { params: Promise<{ badge?: string }> }).params
       : (context as { params: { badge?: string } }).params;
+
   const resolved = await resolveBadgeRequestContext(req as any, params);
   if (!resolved.ok) return NextResponse.json(resolved.body, { status: resolved.status });
+
   const badge = resolved.badge;
-  try {
-    const url = new URL(req.url);
-    const windowKey = parseWindow(url.searchParams.get('window'));
-    const binsN = parseBinsParam(url.searchParams.get('bins'), 256);
-    const appSessionId = (url.searchParams.get('sessionId') ?? 'ui').slice(0, 64);
-    const epsPct = Number(url.searchParams.get('eps') ?? '0.35');
-    const kCycles = Math.max(1, Math.floor(Number(url.searchParams.get('k') ?? '5')));
-    const now = Date.now();
-    const baseSelection = await resolveSymbolSelection(url);
+  const session = resolved.session;
+  const userId = session.userId;
+  const url = new URL(req.url);
+  const windowKey = parseWindowKey(url.searchParams.get("window"));
+  const bins = parseBins(url.searchParams.get("bins"));
 
-    const payload = await withDbContext(
-      {
-        userId: resolved.session.userId,
-        sessionId: badge,
-        isAdmin: resolved.session.isAdmin,
-        path: url.pathname,
-        badgeParam: params?.badge ?? null,
-        resolvedFromSessionMap: (resolved.session as any)?.resolvedFromSessionMap ?? false,
-      },
-      async (client) => {
-        const effectiveCoins = (await getEffectiveSettings({ userId: resolved.session.userId, badge, client })).coinUniverse;
-        const allowedCoins = new Set(effectiveCoins.map((c) => c.toUpperCase()));
-        const filtered = (baseSelection.symbols ?? []).filter((sym) => {
-          const upper = String(sym ?? '').toUpperCase();
-          if (upper.length < 6) return false;
-          const base = upper.slice(0, upper.length - 4);
-          const quote = upper.slice(-4);
-          return allowedCoins.has(base) && allowedCoins.has(quote);
-        });
-        const derived =
-          filtered.length || !(allowedCoins.has("USDT") && allowedCoins.size > 1)
-            ? filtered
-            : Array.from(allowedCoins)
-                .filter((c) => c !== "USDT")
-                .map((base) => `${base}USDT`);
-        return { allowedCoins, symbols: derived };
-      },
+  await setRequestContext({
+    userId,
+    sessionId: badge,
+    badgeParam: params?.badge ?? null,
+    path: url.pathname,
+    resolvedFromSessionMap: (session as any)?.resolvedFromSessionMap ?? false,
+  });
+
+  const selection = await resolveSymbolSelection(url);
+  const payload = await withDbContext(
+    {
+      userId,
+      sessionId: badge,
+      isAdmin: session.isAdmin,
+      path: url.pathname,
+      badgeParam: params?.badge ?? null,
+      resolvedFromSessionMap: (session as any)?.resolvedFromSessionMap ?? false,
+    },
+    async (client) => {
+      const effectiveCoins = (await getEffectiveSettings({ userId, badge, client })).coinUniverse;
+      const allowedCoins = new Set(effectiveCoins.map((c) => c.toUpperCase()));
+      const filtered = (selection.symbols ?? []).filter((sym) => {
+        const upper = String(sym ?? "").toUpperCase();
+        if (upper.length < 6) return false;
+        const base = upper.slice(0, upper.length - 4);
+        const quote = upper.slice(-4);
+        return allowedCoins.has(base) && allowedCoins.has(quote);
+      });
+      const derived =
+        filtered.length || !(allowedCoins.has("USDT") && allowedCoins.size > 1)
+          ? filtered
+          : Array.from(allowedCoins)
+              .filter((c) => c !== "USDT")
+              .map((base) => `${base}USDT`);
+      return { allowedCoins, symbols: derived };
+    },
+  );
+
+  ensureSamplingRuntime();
+
+  const symbols = payload.symbols;
+  if (!symbols.length) {
+    return NextResponse.json(
+      { ok: false, error: "empty_coin_universe", symbols: [], coinsUsed: [], effectiveCoins: Array.from(payload.allowedCoins) },
+      { status: 400, headers: CACHE_HEADERS },
     );
+  }
 
-    const symbols = payload.symbols;
-    if (!symbols.length) {
-      return NextResponse.json(
-        { ok: false, error: "empty_coin_universe", symbols: [], coinsUsed: [], effectiveCoins: Array.from(payload.allowedCoins) },
-        { status: 400 },
-      );
-    }
+  const sampler = getSamplingStore();
+  const out: Record<string, StrAuxSymbolStats> = {};
+  const marketSeries: Array<{ symbol: string; rV_window: number[] }> = [];
+  const gatingBySymbol: Record<string, StrAuxGatingDecision> = {};
 
-    const baseStatsOptions: StatsOptions = {
-      idhr: { alpha: 2.5, sMin: 1e-6, smooth: 3, topK: 8 },
-      epsGfmPct: epsPct,
-      epsBfmPct: epsPct,
-      vScale: 100,
-      tendencyWin: 30,
-      tendencyNorm: 'mad',
+  for (const symbol of symbols) {
+    const points = sampler.getPoints(symbol, windowKey);
+    const marks = sampler.getMarks(symbol, windowKey);
+    const gating = evaluateStrAuxGating({ sampler, symbol, window: windowKey });
+    gatingBySymbol[symbol] = gating;
+    const spanMs = calcSpanMsFromMarks(marks);
+    const diagnostics = {
+      markerCount: marks.length,
+      targetMarkers: gating.thresholds.requiredMarkers,
+      minMarkers: Math.max(1, Math.floor(gating.thresholds.requiredMarkers * 0.8)),
+      pointsCount: points.length,
+      spanMs,
+      asOf: points.length ? new Date(points[points.length - 1].ts).toISOString() : null,
+      no_points: points.length === 0,
+      no_markers: marks.length === 0,
     };
 
-    const out: Record<string, any> = {};
-
-    for (const symbol of symbols) {
-      let metrics: SampledMetricsResult | null = null;
-      try {
-        const store = getShiftState(appSessionId, symbol);
-        const statsOptions: StatsOptions = {
-          ...baseStatsOptions,
-          idhr: { ...(baseStatsOptions.idhr ?? {}), topK: baseStatsOptions.idhr?.topK ?? 8 },
-        };
-        const [met, t24] = await Promise.all([
-          computeSampledMetricsForSymbol(symbol, { window: windowKey, bins: binsN, stats: statsOptions }),
-          fetchTicker24h(symbol),
-        ]);
-        metrics = met;
-
-        if (!metrics.ok) {
-          out[symbol] = {
-            ok: false,
-            error: metrics.error,
-            bins: binsN,
-            window: windowKey,
-            sampling: metrics.sampling,
-          };
-          continue;
-        }
-
-        const stats = metrics.stats;
-        const { meta, sampling, hist, extrema } = metrics;
-        const ap = applyGfmShiftAndStreams(
-          stats.bfm01,
-          store.refGfm01,
-          store.window,
-          store.streams,
-          { epsilonPct: epsPct, windowSize: kCycles, nowTs: meta.lastUpdateTs, price: meta.last },
-        );
-        store.window = ap.window;
-        store.streams = ap.streams;
-        if (ap.isShift) {
-          store.refGfm01 = stats.bfm01;
-          store.uiEpoch += 1;
-          store.shifts += 1;
-        }
-
-        const inertiaTotal = toNullable(stats.inertia?.total);
-        const inertiaStaticVal = toNullable(stats.inertia?.static);
-        const inertiaGrowthVal = toNullable(stats.inertia?.growth);
-
-        const ampVal = toNullable(stats.amp);
-        const voltVal = toNullable(stats.volt);
-        const efficiencyVal = toNullable(stats.efficiency);
-
-        store.streams.inertia = updateStreamScalar(store.streams.inertia, inertiaTotal);
-        store.streams.amp = updateStreamScalar(store.streams.amp, ampVal);
-        store.streams.volt = updateStreamScalar(store.streams.volt, voltVal);
-        store.streams.efficiency = updateStreamScalar(store.streams.efficiency, efficiencyVal);
-
-        const pct24hVal = Number.isFinite(t24.pct24h) ? t24.pct24h : null;
-        const pctDrvVal =
-          meta.n > 1 &&
-          Number.isFinite(meta.prev) &&
-          Number.isFinite(meta.last) &&
-          meta.prev !== 0
-            ? pctDrv(meta.prev, meta.last)
-            : null;
-
-        store.streams.pct24h = updateStreamScalar(store.streams.pct24h, pct24hVal);
-        store.streams.pct_drv = updateStreamScalar(store.streams.pct_drv, pctDrvVal);
-
-        const histCountsForDisruption = Array.isArray(stats.histogram?.counts) && stats.histogram!.counts.length
-          ? stats.histogram!.counts.map((c: any) => Number(c) || 0)
-          : Array.isArray(hist.counts) ? hist.counts.map((c: any) => Number(c) || 0) : [];
-        const disruptionVal = disruptionFromCounts(histCountsForDisruption);
-
-        const gfmAbsVal = toNullable(stats.gfmAbs);
-        const gfmRefVal = toNullable(stats.refGfmAbs);
-        const deltaGfmAbsVal = toNullable(stats.deltaGfmAbs);
-        const deltaGfmPctVal = toNullable(stats.deltaGfmPct);
-
-        const bfmVal = toNullable(stats.bfm01);
-        const bfmRefVal = toNullable(stats.refBfm01);
-        const deltaBfmVal = toNullable(stats.deltaBfm01);
-        const deltaBfmPctVal = toNullable(stats.deltaBfmPct);
-
-        const sigmaVal = toNullable(stats.sigma);
-        const zAbsVal = toNullable(stats.zAbs);
-
-        const openingVal = toNullable(stats.opening);
-        const lastVal = toNullable(stats.last);
-        const prevVal = toNullable(stats.prev);
-
-        store.streams.benchmark = updateStreamScalar(store.streams.benchmark, lastVal);
-
-        const inertiaOut = stats.inertia
-          ? {
-              static: inertiaStaticVal,
-              growth: inertiaGrowthVal,
-              total: inertiaTotal,
-              face: stats.inertia.face ?? null,
-            }
-          : null;
-
-        const metricsOut = {
-          dispersion: { sigma: sigmaVal, zAbs: zAbsVal },
-          gfm: {
-            absolute: gfmAbsVal,
-            reference: gfmRefVal,
-            deltaAbs: deltaGfmAbsVal,
-            deltaPct: deltaGfmPctVal,
-            shifted: Boolean(stats.shiftedGfm),
-          },
-          bfm: {
-            value: bfmVal,
-            reference: bfmRefVal,
-            delta: deltaBfmVal,
-            deltaPct: deltaBfmPctVal,
-            shifted: Boolean(stats.shiftedBfm),
-          },
-          intrinsic: {
-            inertia: inertiaOut,
-            amp: ampVal,
-            volt: voltVal,
-            efficiency: efficiencyVal,
-          },
-          disruption: disruptionVal,
-        };
-
-        const statsOut = {
-          sigma: sigmaVal,
-          zAbs: zAbsVal,
-          gfmAbs: gfmAbsVal,
-          refGfmAbs: gfmRefVal,
-          deltaGfmAbs: deltaGfmAbsVal,
-          deltaGfmPct: deltaGfmPctVal,
-          shiftedGfm: Boolean(stats.shiftedGfm),
-          bfm01: bfmVal,
-          refBfm01: bfmRefVal,
-          deltaBfm01: deltaBfmVal,
-          deltaBfmPct: deltaBfmPctVal,
-          shiftedBfm: Boolean(stats.shiftedBfm),
-          inertia: inertiaOut,
-          amp: ampVal,
-          volt: voltVal,
-          efficiency: efficiencyVal,
-          histogram: stats.histogram ?? null,
-          opening: openingVal,
-          last: lastVal,
-          prev: prevVal,
-        };
-
-        const gfmDelta = {
-          anchorPrice: gfmAbsVal,
-          price: lastVal,
-          absPct: deltaGfmPctVal,
-        };
-
-        out[symbol] = {
-          ok: true,
-          window: windowKey,
-          n: meta.n,
-          cards: {
-            opening: { benchmark: openingVal, pct24h: pct24hVal },
-            live: { benchmark: lastVal, pct_drv: pctDrvVal, pct24h: pct24hVal },
-          },
-          stats: statsOut,
-          metrics: metricsOut,
-          fm: {
-            gfm: gfmAbsVal,
-            gfm_price: gfmAbsVal,
-            gfm_calc_price: gfmAbsVal,
-            gfm_ref_price: gfmRefVal,
-            bfm01: bfmVal,
-            bfm_ref: bfmRefVal,
-            bfm_delta01: deltaBfmVal,
-            bfm_delta_pct: deltaBfmPctVal,
-            bfm_shifted: Boolean(stats.shiftedBfm),
-            sigma: sigmaVal,
-            zAbs: zAbsVal,
-            inertia: inertiaTotal,
-            disruption: disruptionVal,
-            amp: ampVal,
-            volt: voltVal,
-            efficiency: efficiencyVal,
-          },
-          gfmDelta,
-          streams: store.streams,
-          shifts: { nShifts: store.shifts, latestTs: meta.lastUpdateTs },
-          shift_stamp: ap.isShift,
-          hist,
-          extrema,
-          meta: { uiEpoch: store.uiEpoch, epsPct, kCycles },
-          lastUpdateTs: meta.lastUpdateTs,
-          sampling,
-        };
-      } catch (e: any) {
-        const sampling = metrics && 'sampling' in metrics ? metrics.sampling : undefined;
-        out[symbol] = {
-          ok: false,
-          error: String(e?.message ?? e),
-          window: windowKey,
-          bins: binsN,
-          sampling,
-        };
-      }
+    if (gating.state !== "ready") {
+      out[symbol] = buildEmptyStats("collecting", diagnostics);
+      continue;
     }
 
-    const allowedCoinsArr = payload?.allowedCoins ? Array.from(payload.allowedCoins) : [];
-
-    return NextResponse.json({
-      ok: true,
-      symbols,
-      out,
-      window: windowKey,
-      ts: now,
-      universe: {
-        quote: baseSelection.quote,
-        quotes: baseSelection.quotes,
-        bases: baseSelection.bases,
-        defaults: baseSelection.defaults,
-        extras: baseSelection.extras,
-        explicit: baseSelection.explicit,
-        source: baseSelection.source,
-      },
-      ...(process.env.DEBUG_ISOLATION === "1"
-        ? {
-            debugIsolation: {
-              badge,
-              userId: resolved.session.userId,
-              effectiveCoins: allowedCoinsArr,
-              coinsUsed: symbols,
-              allowedSymbolsCount: symbols.length,
-            },
-          }
-        : {}),
-    });
-  } catch (err: any) {
-    return NextResponse.json({ ok: false, error: String(err?.message ?? err) }, { status: 500 });
+    const prepared = buildSymbolStats(symbol, marks, bins, diagnostics);
+    out[symbol] = prepared.stats;
+    if (prepared.rV_window && prepared.stats.status === "ready") {
+      marketSeries.push({ symbol, rV_window: prepared.rV_window });
+    }
   }
+
+  const targetMarkers = symbols.length
+    ? gatingBySymbol[symbols[0] as string]?.thresholds.requiredMarkers ?? 1
+    : 1;
+  const minMarkers = Math.max(1, Math.floor(targetMarkers * 0.8));
+  let filled = ensureSymbolEntries(symbols, out, minMarkers, targetMarkers);
+
+  const marketRef = buildMarketReference(marketSeries);
+  if (marketRef) {
+    for (const entry of marketSeries) {
+      const existing = filled[entry.symbol];
+      if (!existing || existing.status !== "ready") continue;
+      const volt = computeVoltEcosystem(entry.rV_window, marketRef);
+      filled[entry.symbol] = {
+        ...existing,
+        volt_ecosystem_internal: volt,
+        volt_1000: scaleTo1000(volt),
+      };
+    }
+  }
+
+  if (process.env.NODE_ENV !== "production") {
+    if (!Array.isArray(symbols) || symbols.length === 0) {
+      console.warn("[str-aux/stats] empty symbols array");
+    }
+    const missing = symbols.filter((symbol) => !filled[symbol]);
+    if (missing.length) {
+      console.warn("[str-aux/stats] missing symbol entries, filling defaults:", missing);
+      filled = ensureSymbolEntries(symbols, filled, minMarkers, targetMarkers);
+    }
+  }
+
+  const data: StrAuxStatsResponse = {
+    ok: true,
+    ts: Date.now(),
+    window: windowKey,
+    symbols,
+    out: filled,
+    universe: {
+      quote: selection.quote,
+      quotes: selection.quotes,
+      bases: selection.bases,
+      defaults: selection.defaults,
+      extras: selection.extras,
+      explicit: selection.explicit,
+      source: selection.source,
+    },
+  };
+
+  const gating = summarizeGatingDecisions(Object.values(gatingBySymbol));
+  console.info("[str-aux/stats] gating", {
+    window: windowKey,
+    state: gating.state,
+    reason: gating.reason,
+    counts: gating.counts,
+    windowMinutes: gating.coverage.windowMinutes,
+    expectedMinutes: gating.coverage.expectedMinutes,
+  });
+
+  return NextResponse.json(
+    {
+      ok: true,
+      gating,
+      gatingBySymbol,
+      data: gating.state === "ready" ? data : null,
+      ...data,
+    },
+    { status: 200, headers: CACHE_HEADERS },
+  );
+}
+
+function parseWindowKey(value: string | null): SamplingWindowKey {
+  if (value === "1h" || value === "3h") return value;
+  return "40m";
+}
+
+function parseBins(value: string | null): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return BINS;
+  return Math.max(8, Math.min(1024, Math.round(parsed)));
+}
+
+function calcSpanMsFromMarks(marks: SamplingMark[]) {
+  if (!marks.length) return 0;
+  const first = marks[0]?.startedAt ?? null;
+  const last = marks[marks.length - 1]?.closedAt ?? null;
+  if (first == null || last == null) return 0;
+  return Math.max(0, last - first);
+}
+
+function buildSymbolStats(
+  marksRaw: SamplingMark[],
+  bins: number,
+  diagnostics: StrAuxSymbolStats["diagnostics"],
+): { stats: StrAuxSymbolStats; rV_window: number[] | null } {
+  const marks = marksRaw;
+  try {
+    const markerIndividuals = marks.map((mark) => buildIndividualsFromMark(mark));
+    const windowIndividuals = markerIndividuals.flat();
+    if (!windowIndividuals.length) {
+      return {
+        stats: buildEmptyStats("warning", {
+          ...diagnostics,
+          error: "no_book_levels",
+        }),
+        rV_window: null,
+      };
+    }
+
+    const axis = buildPriceAxis(windowIndividuals, { bins });
+    const windowDensity = accumulateDensities(windowIndividuals, axis);
+    const perMarker = markerIndividuals.map((individuals) => accumulateDensities(individuals, axis));
+
+    const topB_O = selectTopSuperBins(windowDensity.orders);
+    const topB_V = selectTopSuperBins(windowDensity.volume);
+    const binsO = mapSuperBinsToSubBins(topB_O, axis.bins);
+
+    const population = computePopulationWeights(perMarker, topB_O, topB_V, axis.bins);
+
+    const refs = marks.map((mark) => resolveRef40(mark));
+    const r = computeReturns(refs);
+    const rO = r.map((value, idx) => (population.wO[idx] ?? 0) * value);
+    const rV = r.map((value, idx) => (population.wV[idx] ?? 0) * value);
+
+    const r_window = r.slice(1);
+    const rO_window = rO.slice(1);
+    const rV_window = rV.slice(1);
+    const r_now = lastOrNull(r_window);
+    const rO_now = lastOrNull(rO_window);
+    const rV_now = lastOrNull(rV_window);
+
+    const efficiency_O = toFiniteOrNull(efficiencyFromDensity(windowDensity.orders, binsO));
+    const sigma = toFiniteOrNull(rV_window.length ? robustSigma(rV_window) : null);
+    const sigma_O = toFiniteOrNull(rO_window.length ? robustSigma(rO_window) : null);
+    const zAbs = rO_window.length && rO_now != null
+      ? toFiniteOrNull(zAbsFromReturns(rO_window, rO_now))
+      : null;
+    const disruptionInstant = rO_window.length && rO_now != null
+      ? toFiniteOrNull(disruptionFromReturns(rO_window, rO_now))
+      : null;
+
+    const wPair_window = population.wPair.slice(1);
+    const inertia = rO_window.length === wPair_window.length && rO_window.length
+      ? toFiniteOrNull(inertiaFromReturns(rO_window, wPair_window))
+      : null;
+
+    const swing = rO_window.length ? mad(rO_window) : 0;
+    const sigma_ref = Math.max(swing, EPS);
+    const flips = rO_window.length === wPair_window.length && rO_window.length
+      ? weightedFracFlips(rO_window, wPair_window)
+      : 0;
+    const amp_internal = rO_window.length ? toFiniteOrNull(ampInternal(swing, flips, sigma_ref)) : null;
+    const amp_1000 = scaleTo1000(amp_internal);
+
+    const regime = rO_window.length ? regimeEnergy(rO_window) : null;
+    const regime_energy_internal = regime ? toFiniteOrNull(regime.regime_energy_internal) : null;
+    const regime_energy_50 = scaleTo50(regime_energy_internal);
+
+    const BFM = rV_window.length ? toFiniteOrNull(emaLast(rV_window, STR_AUX_PARAMS.alpha_slow)) : null;
+
+    const { GFM_ref, GFM_abs, GFM_delta, GFM_delta_pct } = computeGfmFromReturns(refs, rO);
+
+    const stats: StrAuxSymbolStats = {
+      status: "ready",
+      topB_O,
+      topB_V,
+      pO_window: population.pO.map((value) => clamp(value, 0, 1)),
+      pV_window: population.pV.map((value) => clamp(value, 0, 1)),
+      wO_window: population.wO.map((value) => clamp(value, 0, 1)),
+      wV_window: population.wV.map((value) => clamp(value, 0, 1)),
+      r_window,
+      rO_window,
+      rV_window,
+      r_now,
+      rO_now,
+      rV_now,
+      efficiency_O,
+      sigma,
+      sigma_O,
+      zAbs,
+      disruptionInstant,
+      inertia,
+      amp_internal,
+      amp_1000,
+      GFM_ref,
+      GFM_abs,
+      GFM_delta,
+      GFM_delta_pct,
+      regime_energy_internal,
+      regime_energy_50,
+      BFM,
+      volt_ecosystem_internal: null,
+      volt_1000: null,
+      diagnostics,
+    };
+
+    return { stats, rV_window };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "stats_failed";
+    return {
+      stats: buildEmptyStats("warning", {
+        ...diagnostics,
+        error: message,
+      }),
+      rV_window: null,
+    };
+  }
+}
+
+function buildEmptyStats(
+  status: StrAuxSymbolStats["status"],
+  diagnostics: StrAuxSymbolStats["diagnostics"],
+): StrAuxSymbolStats {
+  return {
+    status,
+    topB_O: [],
+    topB_V: [],
+    pO_window: [],
+    pV_window: [],
+    wO_window: [],
+    wV_window: [],
+    r_window: [],
+    rO_window: [],
+    rV_window: [],
+    r_now: null,
+    rO_now: null,
+    rV_now: null,
+    efficiency_O: null,
+    sigma: null,
+    sigma_O: null,
+    zAbs: null,
+    disruptionInstant: null,
+    inertia: null,
+    amp_internal: null,
+    amp_1000: null,
+    GFM_ref: null,
+    GFM_abs: null,
+    GFM_delta: null,
+    GFM_delta_pct: null,
+    regime_energy_internal: null,
+    regime_energy_50: null,
+    BFM: null,
+    volt_ecosystem_internal: null,
+    volt_1000: null,
+    diagnostics,
+  };
+}
+
+function ensureSymbolEntries(
+  symbols: string[],
+  out: Record<string, StrAuxSymbolStats>,
+  minMarkers: number,
+  targetMarkers: number,
+) {
+  const filled: Record<string, StrAuxSymbolStats> = { ...out };
+  for (const symbol of symbols) {
+    if (filled[symbol]) continue;
+    filled[symbol] = {
+      ...buildEmptyStats("warning", {
+        markerCount: 0,
+        targetMarkers,
+        minMarkers,
+        pointsCount: 0,
+        spanMs: 0,
+        asOf: null,
+        no_points: true,
+        no_markers: true,
+        error: "missing_symbol",
+      }),
+    };
+  }
+  return filled;
+}
+
+function buildIndividualsFromMark(mark: SamplingMark): Individual[] {
+  const out: Individual[] = [];
+  for (const point of mark.points ?? []) {
+    for (const lvl of point.book?.bids ?? []) {
+      if (Number.isFinite(lvl?.price) && Number.isFinite(lvl?.qty)) {
+        out.push({ px: lvl.price, qty: lvl.qty });
+      }
+    }
+    for (const lvl of point.book?.asks ?? []) {
+      if (Number.isFinite(lvl?.price) && Number.isFinite(lvl?.qty)) {
+        out.push({ px: lvl.price, qty: lvl.qty });
+      }
+    }
+  }
+  return out;
+}
+
+function resolveRef40(mark: SamplingMark): number {
+  const close = Number(mark?.price?.close);
+  if (Number.isFinite(close) && close > 0) return close;
+  const lastPoint = mark.points?.[mark.points.length - 1];
+  const mid = Number(lastPoint?.mid);
+  if (Number.isFinite(mid) && mid > 0) return mid;
+  return NaN;
+}
+
+function computeReturns(refs: number[]): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < refs.length; i += 1) {
+    const prev = i > 0 ? refs[i - 1] : refs[i];
+    const cur = refs[i];
+    if (prev > 0 && cur > 0) out.push(Math.log(cur / prev));
+    else out.push(0);
+  }
+  return out;
+}
+
+function computeGfmFromReturns(refs: number[], rO: number[]) {
+  const base = Number(refs[0]);
+  if (!Number.isFinite(base) || base <= 0 || !rO.length) {
+    return { GFM_ref: null, GFM_abs: null, GFM_delta: null, GFM_delta_pct: null };
+  }
+  const prices: number[] = new Array(rO.length).fill(0);
+  prices[0] = base;
+  for (let i = 1; i < rO.length; i += 1) {
+    prices[i] = prices[i - 1] * Math.exp(rO[i] ?? 0);
+  }
+  const hist = computeIdhrBins(
+    prices.map((price) => ({ price })),
+    { benchmark: base },
+  );
+  let modeIdx = 0;
+  let best = -Infinity;
+  for (let i = 0; i < hist.counts.length; i += 1) {
+    const v = hist.counts[i] ?? 0;
+    if (v > best) {
+      best = v;
+      modeIdx = i;
+    }
+  }
+  const gfmReturn = hist.edges[modeIdx] ?? 0;
+  const GFM_abs = base * Math.exp(gfmReturn);
+  const GFM_ref = base;
+  const GFM_delta = GFM_abs - GFM_ref;
+  const GFM_delta_pct = GFM_ref > 0 ? ((GFM_abs / GFM_ref) - 1) * 100 : null;
+  return {
+    GFM_ref: toFiniteOrNull(GFM_ref),
+    GFM_abs: toFiniteOrNull(GFM_abs),
+    GFM_delta: toFiniteOrNull(GFM_delta),
+    GFM_delta_pct: toFiniteOrNull(GFM_delta_pct),
+  };
+}
+
+function buildMarketReference(
+  entries: Array<{ symbol: string; rV_window: number[] }>,
+): number[] | null {
+  if (!entries.length) return null;
+  const minLen = Math.min(...entries.map((entry) => entry.rV_window.length));
+  if (!Number.isFinite(minLen) || minLen <= 1) return null;
+  const ref: number[] = [];
+  for (let i = 0; i < minLen; i += 1) {
+    let sum = 0;
+    let count = 0;
+    for (const entry of entries) {
+      const value = entry.rV_window[entry.rV_window.length - minLen + i];
+      if (Number.isFinite(value)) {
+        sum += value;
+        count += 1;
+      }
+    }
+    ref.push(count ? sum / count : 0);
+  }
+  return ref;
+}
+
+function computeVoltEcosystem(window: number[], marketRef: number[]): number | null {
+  const n = Math.min(window.length, marketRef.length);
+  if (n <= 1) return null;
+  const x = window.slice(window.length - n);
+  const y = marketRef.slice(marketRef.length - n);
+  const corr = correlation(x, y);
+  if (corr == null) return null;
+  return clamp(100 * (1 - Math.abs(corr)), 0, 100);
+}
+
+function correlation(a: number[], b: number[]): number | null {
+  const n = Math.min(a.length, b.length);
+  if (n <= 1) return null;
+  let sumA = 0;
+  let sumB = 0;
+  for (let i = 0; i < n; i += 1) {
+    sumA += a[i];
+    sumB += b[i];
+  }
+  const meanA = sumA / n;
+  const meanB = sumB / n;
+  let num = 0;
+  let denA = 0;
+  let denB = 0;
+  for (let i = 0; i < n; i += 1) {
+    const da = a[i] - meanA;
+    const db = b[i] - meanB;
+    num += da * db;
+    denA += da * da;
+    denB += db * db;
+  }
+  const denom = Math.sqrt(denA) * Math.sqrt(denB);
+  if (!(denom > 0)) return null;
+  return num / denom;
+}
+
+function scaleTo1000(value: number | null): number | null {
+  if (!Number.isFinite(value as number)) return null;
+  return clamp((value as number) * 10, 0, 1000);
+}
+
+function scaleTo50(value: number | null): number | null {
+  if (!Number.isFinite(value as number)) return null;
+  return clamp((value as number) / 2, 0, 50);
+}
+
+function toFiniteOrNull(value: number | null): number | null {
+  if (!Number.isFinite(value as number)) return null;
+  return value as number;
+}
+
+function lastOrNull(values: number[]): number | null {
+  if (!values.length) return null;
+  const value = values[values.length - 1];
+  return Number.isFinite(value) ? value : null;
 }

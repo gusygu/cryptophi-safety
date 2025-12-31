@@ -38,11 +38,11 @@ async function streamSamples(store: SamplingStore, totalMarks: number) {
 }
 
 describe("SamplingStore", () => {
-  it("collects 5s points and emits marks with expected samples per 40s cycle", async () => {
+  it("collects 10s points and emits marks with expected samples per 80s cycle", async () => {
     const store = new SamplingStore(DEFAULT_SAMPLER_CONFIG);
     await streamSamples(store, 1);
 
-    const marks = store.getMarks(SYMBOL, "30m");
+    const marks = store.getMarks(SYMBOL, "40m");
     expect(marks).toHaveLength(1);
     const mark = marks[0]!;
 
@@ -56,13 +56,13 @@ describe("SamplingStore", () => {
     }
     expect(mark.points.every((p) => p.book.bids.length + p.book.asks.length > 0)).toBe(true);
 
-    const history = store.getPoints(SYMBOL, "30m");
+    const history = store.getPoints(SYMBOL, "40m");
     expect(history.length).toBe(store.expectedPoints + 1);
     expect(history[0]?.ts).toBe(0);
     expect(history[history.length - 1]?.ts).toBe(DEFAULT_SAMPLER_CONFIG.cycleDurationMs);
   });
 
-  it("maintains sequential marks and window capacities across 30m/1h/3h buffers", async () => {
+  it("maintains sequential marks and window capacities across 40m/1h/3h buffers", async () => {
     const store = new SamplingStore(DEFAULT_SAMPLER_CONFIG);
     const targetMarks = DEFAULT_SAMPLER_CONFIG.windows["3h"].capacity + 5;
     await streamSamples(store, targetMarks);
@@ -84,7 +84,7 @@ describe("SamplingStore", () => {
       expect(marks[marks.length - 1]?.startedAt).toBe(expectedLast);
     };
 
-    assertWindow("30m");
+    assertWindow("40m");
     assertWindow("1h");
     assertWindow("3h");
   });

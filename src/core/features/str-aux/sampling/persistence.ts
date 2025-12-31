@@ -1,177 +1,293 @@
 import { query } from "@/core/db/db_server";
-import type { SamplingPoint } from "./types";
+import { getServerRequestContext } from "@/lib/server/request-context";
+import type { SamplingMark, SamplingPoint, SamplingWindowKey } from "./types";
+import { MARKER_INTERVAL_MS, MARKER_SAMPLES, WINDOW_MARKERS } from "@/lib/str-aux/types";
 
-type LoopsState = {
-  buckets: Set<string>;
+type PersistContext = {
+  badge: string;
+  userId: string | null;
 };
+
+type PendingPoint = {
+  ctx: PersistContext;
+  point: SamplingPoint;
+};
+
+type PendingMarker = {
+  ctx: PersistContext;
+  symbol: string;
+  marker: SamplingMark;
+};
+
+type PendingWindow = {
+  ctx: PersistContext;
+  symbol: string;
+  windowKey: SamplingWindowKey;
+  windowStartMs: number;
+  windowEndMs: number;
+  markers: SamplingMark[];
+};
+
+const PERSIST_INTERVAL_MS = 5_000;
+const pendingPoints = new Map<string, PendingPoint>();
+const pendingMarkers = new Map<string, PendingMarker>();
+const pendingWindows = new Map<string, PendingWindow>();
+let persistTimer: NodeJS.Timeout | null = null;
+let tablesReady = false;
+let tablesPromise: Promise<void> | null = null;
 
 declare global {
    
   var __STR_AUX_PERSIST_LOOPS__:
-    | { loops: LoopsState; started: boolean }
+    | { started: boolean }
     | undefined;
 }
 
-const PERSIST_INTERVAL_MS = Number(process.env.STR_SAMPLER_PERSIST_MS ?? 5_000);
-const pendingBuckets = new Map<string, SamplingPoint>();
-let dirtySymbols = new Set<string>();
-let persistTimer: NodeJS.Timeout | null = null;
+function resolvePersistContext(): PersistContext {
+  const ctx = getServerRequestContext();
+  const badge = String(process.env.STR_AUX_SAMPLER_BADGE ?? "").trim() || ctx?.sessionId || "global";
+  return { badge, userId: ctx?.userId ?? null };
+}
 
-export function enqueueBucketPersistence(point: SamplingPoint) {
-  pendingBuckets.set(`${point.symbol}:${point.bucketEnd}`, point);
-  dirtySymbols.add(point.symbol);
+export function enqueuePointPersistence(point: SamplingPoint) {
+  if (!globalThis.__STR_AUX_PERSIST_LOOPS__?.started) return;
+  const ctx = resolvePersistContext();
+  const key = `${ctx.badge}:${point.symbol}:${point.ts}`;
+  pendingPoints.set(key, { ctx, point });
+  scheduleFlush();
+}
+
+export function enqueueMarkerPersistence(symbol: string, marker: SamplingMark) {
+  if (!globalThis.__STR_AUX_PERSIST_LOOPS__?.started) return;
+  const ctx = resolvePersistContext();
+  if (marker.pointsCount < MARKER_SAMPLES) return;
+  const key = `${ctx.badge}:${symbol}:${marker.startedAt}`;
+  pendingMarkers.set(key, { ctx, symbol, marker });
+  scheduleFlush();
+}
+
+export function enqueueWindowPersistence(input: {
+  symbol: string;
+  windowKey: SamplingWindowKey;
+  windowStartMs: number;
+  windowEndMs: number;
+  markers: SamplingMark[];
+}) {
+  if (!globalThis.__STR_AUX_PERSIST_LOOPS__?.started) return;
+  const ctx = resolvePersistContext();
+  if (input.markers.length < WINDOW_MARKERS) return;
+  const key = `${ctx.badge}:${input.symbol}:${input.windowStartMs}`;
+  pendingWindows.set(key, { ctx, ...input });
+  scheduleFlush();
+}
+
+export function startPersistenceLoop() {
+  if (globalThis.__STR_AUX_PERSIST_LOOPS__?.started) return;
+  globalThis.__STR_AUX_PERSIST_LOOPS__ = { started: true };
+  scheduleFlush();
+}
+
+function scheduleFlush() {
   if (!persistTimer) {
-    persistTimer = setTimeout(flushPendingBuckets, PERSIST_INTERVAL_MS);
+    persistTimer = setTimeout(flushPending, PERSIST_INTERVAL_MS);
   }
 }
 
-async function flushPendingBuckets() {
+async function flushPending() {
   persistTimer = null;
-  if (!pendingBuckets.size) {
-    dirtySymbols.clear();
-    return;
+  if (!pendingPoints.size && !pendingMarkers.size && !pendingWindows.size) return;
+  await ensureTables();
+
+  const points = Array.from(pendingPoints.values());
+  pendingPoints.clear();
+  const markers = Array.from(pendingMarkers.values());
+  pendingMarkers.clear();
+  const windows = Array.from(pendingWindows.values());
+  pendingWindows.clear();
+
+  for (const item of points) {
+    try {
+      await persistPoint(item);
+    } catch (err) {
+      console.warn("[str-aux sampler] point persist failed", item.point.symbol, err);
+    }
   }
 
-  const toPersist = Array.from(pendingBuckets.values());
-  pendingBuckets.clear();
-  dirtySymbols = new Set<string>();
-
-  for (const point of toPersist) {
+  for (const item of markers) {
     try {
-      await persistBucket(point);
+      await persistMarker(item);
     } catch (err) {
-      console.warn("[str-aux sampler] failed to persist bucket", point.symbol, err);
+      console.warn("[str-aux sampler] marker persist failed", item.symbol, err);
+    }
+  }
+
+  for (const item of windows) {
+    try {
+      await persistWindow(item);
+    } catch (err) {
+      console.warn("[str-aux sampler] window persist failed", item.symbol, err);
     }
   }
 }
 
-async function persistBucket(point: SamplingPoint) {
-  const ts = point.bucketEnd;
-  const density = {
+async function ensureTables() {
+  if (tablesReady) return;
+  if (!tablesPromise) {
+    tablesPromise = (async () => {
+      await query("CREATE SCHEMA IF NOT EXISTS str_aux");
+      await query(`
+        CREATE TABLE IF NOT EXISTS str_aux.points_10s (
+          badge text NOT NULL,
+          symbol text NOT NULL,
+          ts timestamptz NOT NULL,
+          user_id uuid,
+          point jsonb NOT NULL,
+          created_at timestamptz NOT NULL DEFAULT now(),
+          PRIMARY KEY (badge, symbol, ts)
+        )
+      `);
+      await query(`
+        CREATE TABLE IF NOT EXISTS str_aux.markers_80s (
+          badge text NOT NULL,
+          symbol text NOT NULL,
+          marker_start timestamptz NOT NULL,
+          marker_end timestamptz NOT NULL,
+          user_id uuid,
+          points jsonb NOT NULL,
+          points_count int NOT NULL,
+          created_at timestamptz NOT NULL DEFAULT now(),
+          PRIMARY KEY (badge, symbol, marker_start)
+        )
+      `);
+      await query(`
+        CREATE TABLE IF NOT EXISTS str_aux.windows_40m (
+          badge text NOT NULL,
+          symbol text NOT NULL,
+          window_label text NOT NULL,
+          window_start timestamptz NOT NULL,
+          window_end timestamptz NOT NULL,
+          user_id uuid,
+          markers jsonb NOT NULL,
+          markers_count int NOT NULL,
+          created_at timestamptz NOT NULL DEFAULT now(),
+          PRIMARY KEY (badge, symbol, window_label, window_start)
+        )
+      `);
+      await query(`
+        CREATE INDEX IF NOT EXISTS ix_points_10s_recent
+        ON str_aux.points_10s (symbol, ts DESC)
+      `);
+      await query(`
+        CREATE INDEX IF NOT EXISTS ix_markers_80s_recent
+        ON str_aux.markers_80s (symbol, marker_start DESC)
+      `);
+      await query(`
+        CREATE INDEX IF NOT EXISTS ix_windows_40m_recent
+        ON str_aux.windows_40m (symbol, window_label, window_start DESC)
+      `);
+    })()
+      .then(() => {
+        tablesReady = true;
+      })
+      .catch((err) => {
+        tablesPromise = null;
+        throw err;
+      });
+  }
+  await tablesPromise;
+}
+
+async function persistPoint(item: PendingPoint) {
+  const { ctx, point } = item;
+  const payload = {
+    symbol: point.symbol,
+    ts: point.ts,
     mid: point.mid,
     bestBid: point.bestBid,
     bestAsk: point.bestAsk,
     spread: point.spread,
     bidVolume: point.bidVolume,
     askVolume: point.askVolume,
+    book: point.book,
+    bucketStart: point.bucketStart,
+    bucketEnd: point.bucketEnd,
   };
-
-  const meta = point.bucketMeta ?? defaultBucketMeta(point);
-
-  const stats = {
-    v_inner: null,
-    v_outer: null,
-    v_swap: null,
-    v_tendency: null,
-    disruption: null,
-    amp: null,
-    volt: null,
-    inertia: null,
-    mode_general: null,
-    mode_b: null,
-  };
-
-  await query(`select str_aux.upsert_sample_5s_model($1, to_timestamp($2/1000.0), $3::jsonb)`, [
-    point.symbol,
-    ts,
-    JSON.stringify({
-      bucket_start: point.bucketStart,
-      bucket_end: point.bucketEnd,
-      book: point.book,
-      density,
-      stats: {
-        bucket_count: meta.bucketCount,
-        tick_ms_min: meta.tickMsMin,
-        tick_ms_max: meta.tickMsMax,
-        tick_ms_avg: meta.tickMsAvg,
-        spread_min: meta.spreadMin,
-        spread_max: meta.spreadMax,
-        spread_avg: meta.spreadAvg,
-        mid_min: meta.midMin,
-        mid_max: meta.midMax,
-        top_bid_vol: meta.topBidVol,
-        top_ask_vol: meta.topAskVol,
-        liquidity_imbalance: meta.liquidityImbalance,
-        quality_flags: meta.qualityFlags,
-      },
-    }),
-  ]);
-
   await query(
-    `select str_aux.upsert_sample_5s(
-       $1::text, to_timestamp($2/1000.0),
-       $3::numeric, $4::numeric, $5::numeric, $6::numeric,
-       $7::numeric, $8::numeric, $9::numeric, $10::numeric,
-       $11::smallint, $12::smallint, $13::jsonb,
-       $14::smallint, $15::int, $16::int, $17::int,
-       $18::numeric, $19::numeric, $20::numeric,
-       $21::numeric, $22::numeric,
-       $23::numeric,
-       $24::jsonb
-     )`,
-    [
-      point.symbol,
-      ts,
-      stats.v_inner,
-      stats.v_outer,
-      stats.v_swap,
-      stats.v_tendency,
-      stats.disruption,
-      stats.amp,
-      stats.volt,
-      stats.inertia,
-      stats.mode_general,
-      stats.mode_b,
-      {
-        density,
-        bucket_start: point.bucketStart,
-        bucket_end: point.bucketEnd,
-        top_bid_vol: meta.topBidVol,
-        top_ask_vol: meta.topAskVol,
-      },
-      meta.bucketCount || null,
-      meta.tickMsMin,
-      meta.tickMsMax,
-      meta.tickMsAvg,
-      meta.spreadMin,
-      meta.spreadMax,
-      meta.spreadAvg,
-      meta.midMin,
-      meta.midMax,
-      meta.liquidityImbalance,
-      JSON.stringify(meta.qualityFlags ?? []),
-    ]
+    `
+      INSERT INTO str_aux.points_10s
+        (badge, symbol, ts, user_id, point)
+      VALUES ($1,$2,to_timestamp($3/1000.0),$4,$5::jsonb)
+      ON CONFLICT (badge, symbol, ts)
+      DO UPDATE SET point = EXCLUDED.point, user_id = EXCLUDED.user_id, created_at = now()
+    `,
+    [ctx.badge, point.symbol, point.ts, ctx.userId, JSON.stringify(payload)],
   );
 }
 
-export function startPersistenceLoop() {
-  if (globalThis.__STR_AUX_PERSIST_LOOPS__?.started) return;
-  globalThis.__STR_AUX_PERSIST_LOOPS__ = {
-    loops: { buckets: new Set<string>() },
-    started: true,
-  };
-  if (!persistTimer) {
-    persistTimer = setTimeout(flushPendingBuckets, PERSIST_INTERVAL_MS);
-  }
+async function persistMarker(item: PendingMarker) {
+  const { ctx, symbol, marker } = item;
+  const points = marker.points.map((pt) => ({
+    symbol: pt.symbol,
+    ts: pt.ts,
+    mid: pt.mid,
+    bestBid: pt.bestBid,
+    bestAsk: pt.bestAsk,
+    spread: pt.spread,
+    bidVolume: pt.bidVolume,
+    askVolume: pt.askVolume,
+    book: pt.book,
+    bucketStart: pt.bucketStart,
+    bucketEnd: pt.bucketEnd,
+  }));
+  await query(
+    `
+      INSERT INTO str_aux.markers_80s
+        (badge, symbol, marker_start, marker_end, user_id, points, points_count)
+      VALUES ($1,$2,to_timestamp($3/1000.0),to_timestamp($4/1000.0),$5,$6::jsonb,$7)
+      ON CONFLICT (badge, symbol, marker_start)
+      DO UPDATE SET points = EXCLUDED.points, points_count = EXCLUDED.points_count, user_id = EXCLUDED.user_id, created_at = now()
+    `,
+    [
+      ctx.badge,
+      symbol,
+      marker.startedAt,
+      marker.closedAt,
+      ctx.userId,
+      JSON.stringify(points),
+      marker.pointsCount,
+    ],
+  );
 }
 
-function defaultBucketMeta(point: SamplingPoint) {
-  const topBidVol = point.book.bids.slice(0, 5).reduce((sum, lvl) => sum + lvl.qty, 0);
-  const topAskVol = point.book.asks.slice(0, 5).reduce((sum, lvl) => sum + lvl.qty, 0);
-  const topTotal = topBidVol + topAskVol;
-  return {
-    bucketCount: 1,
-    tickMsMin: null,
-    tickMsMax: null,
-    tickMsAvg: null,
-    spreadMin: point.spread,
-    spreadMax: point.spread,
-    spreadAvg: point.spread,
-    midMin: point.mid,
-    midMax: point.mid,
-    topBidVol,
-    topAskVol,
-    liquidityImbalance: topTotal > 0 ? (topBidVol - topAskVol) / topTotal : null,
-    qualityFlags: [],
-  };
+async function persistWindow(item: PendingWindow) {
+  const { ctx, symbol, windowKey, windowStartMs, windowEndMs, markers } = item;
+  const markerRefs = markers.map((mark) => ({
+    markerStart: mark.startedAt,
+    markerEnd: mark.closedAt,
+    pointsCount: mark.pointsCount,
+  }));
+  await query(
+    `
+      INSERT INTO str_aux.windows_40m
+        (badge, symbol, window_label, window_start, window_end, user_id, markers, markers_count)
+      VALUES ($1,$2,$3,to_timestamp($4/1000.0),to_timestamp($5/1000.0),$6,$7::jsonb,$8)
+      ON CONFLICT (badge, symbol, window_label, window_start)
+      DO UPDATE SET markers = EXCLUDED.markers, markers_count = EXCLUDED.markers_count, user_id = EXCLUDED.user_id, created_at = now()
+    `,
+    [
+      ctx.badge,
+      symbol,
+      windowKey,
+      windowStartMs,
+      windowEndMs,
+      ctx.userId,
+      JSON.stringify(markerRefs),
+      markers.length,
+    ],
+  );
+}
+
+export function isMarkerGap(prev: SamplingMark, next: SamplingMark) {
+  const gapMs = next.startedAt - prev.closedAt;
+  return gapMs > MARKER_INTERVAL_MS * 1.5;
 }

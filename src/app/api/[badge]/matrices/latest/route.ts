@@ -7,6 +7,7 @@ import {
   getPrevValue,
 } from "@/core/db/db";
 import { liveFromSources } from "@/core/features/matrices/liveFromSources";
+import { liveFromDbTickers } from "@/core/features/matrices/liveFromDb";
 import {
   configureBenchmarkProviders,
   computeFromDbAndLive,
@@ -114,6 +115,7 @@ function ensureWindow(win: string | null | undefined): MatrixWindow {
 type MatValues = Record<string, Record<string, number | null>>;
 const LIVE_TIMEOUT_MS = Number(process.env.MATRICES_LIVE_TIMEOUT_MS ?? 4_000);
 const LIVE_ENABLED = process.env.MATRICES_LIVE_DISABLED !== "true";
+type LiveSource = "entrypoint" | "db";
 
 type MatricesLatestSuccessPayload = {
   ok: true;
@@ -261,6 +263,7 @@ type BuildMatricesLatestArgs = {
   window?: string | null;
   appSessionId?: string | null;
   allowedCoins?: string[];
+  liveSource?: LiveSource;
 };
 
 const pickValues = (coins: readonly string[], vals: MatValues): MatValues => {
@@ -286,6 +289,9 @@ export async function buildMatricesLatestPayload(
   const quote = (params.quote ?? "USDT").toUpperCase();
   const window = ensureWindow(params.window ?? null);
   const appSessionId = params.appSessionId ?? params.badge ?? null;
+  const liveSource: LiveSource =
+    params.liveSource ??
+    (process.env.MATRICES_LIVE_SOURCE === "db" ? "db" : "entrypoint");
 
   try {
     const queryCoinsNormalized = Array.isArray(params.coins)
@@ -308,14 +314,20 @@ export async function buildMatricesLatestPayload(
       return emptyMatricesPayload({ coins: requestedCoins, quote, window });
     }
 
-    const live = await withTimeout(
-      liveFromSources(requestedCoins),
-      LIVE_TIMEOUT_MS,
-      "liveFromSources"
-    ).catch((err) => {
-      console.warn("[matrices/latest] liveFromSources failed:", err);
-      return null;
-    });
+    const live =
+      liveSource === "db"
+        ? await withTimeout(liveFromDbTickers(requestedCoins), LIVE_TIMEOUT_MS, "liveFromDbTickers").catch(
+            (err) => {
+              console.warn("[matrices/latest] liveFromDbTickers failed:", err);
+              return null;
+            }
+          )
+        : await withTimeout(liveFromSources(requestedCoins), LIVE_TIMEOUT_MS, "liveFromSources").catch(
+            (err) => {
+              console.warn("[matrices/latest] liveFromSources failed:", err);
+              return null;
+            }
+          );
 
     if (!live) {
       return emptyMatricesPayload({ coins: requestedCoins, quote, window });

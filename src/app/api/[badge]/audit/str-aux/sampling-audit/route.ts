@@ -2,25 +2,16 @@ import { NextResponse } from "next/server";
 import { resolveBadgeRequestContext } from "@/app/(server)/auth/session";
 import { setRequestContext } from "@/lib/server/request-context";
 import { sql } from "@/core/db/db";
+import { MARKER_SAMPLES } from "@/lib/str-aux/types";
 
 type SamplingWindowKey = "30m" | "1h" | "3h";
 
 type LedgerRow = {
-  id?: string;
   symbol: string | null;
-  window_label: string | null;
-  sample_ts: string | null;
-  last_tick_ts: string | null;
-  drift_ms: number | null;
-  jitter_ms: number | null;
-  produced_rows: number | null;
-  status: string | null;
-  last_error: string | null;
-  cycle_id: string | null;
-  marker_id: string | null;
-  bytes_processed: number | null;
-  rows_processed: number | null;
-  updated_at: string | null;
+  marker_start: string | null;
+  marker_end: string | null;
+  points_count: number | null;
+  created_at: string | null;
 };
 
 type SamplingAudit = {
@@ -34,6 +25,26 @@ type SamplingAudit = {
     actualSamples: number;
     coveragePct: number;
     lagMs: number | null;
+  };
+  binning: {
+    summary: {
+      firstSampleTs: string | null;
+      lastSampleTs: string | null;
+      expectedSamples: number;
+      actualSamples: number;
+      coveragePct: number;
+      lagMs: number | null;
+      avgBids: number | null;
+      avgAsks: number | null;
+      avgBytes: number | null;
+    };
+    rows: Array<{
+      symbol: string | null;
+      sampleTs: string | null;
+      bidsCount: number | null;
+      asksCount: number | null;
+      bytes: number | null;
+    }>;
   };
   ledger: Array<{
     symbol: string | null;
@@ -61,8 +72,10 @@ type SamplingAudit = {
   };
 };
 
+const POINT_SECONDS = 10;
+
 const WINDOW_SECONDS: Record<SamplingWindowKey, number> = {
-  "30m": 30 * 60,
+  "30m": 40 * 60,
   "1h": 60 * 60,
   "3h": 3 * 60 * 60,
 };
@@ -72,102 +85,60 @@ function parseWindow(value: string | null): SamplingWindowKey {
   return v === "1h" || v === "3h" ? (v as SamplingWindowKey) : "30m";
 }
 
-async function ensureLedgerTable() {
-  await sql`
-    DO $DDL$
-    BEGIN
-      EXECUTE 'CREATE SCHEMA IF NOT EXISTS str_aux';
-      IF to_regclass('str_aux.sample_point_ledger') IS NULL THEN
-        CREATE TABLE str_aux.sample_point_ledger (
-          id bigserial PRIMARY KEY,
-          symbol text,
-          window_label text,
-          sample_ts timestamptz,
-          last_tick_ts timestamptz,
-          drift_ms int,
-          jitter_ms int,
-          produced_rows int,
-          status text,
-          last_error text,
-          cycle_id text,
-          marker_id text,
-          bytes_processed bigint,
-          rows_processed int,
-          user_id uuid,
-          app_session_id text,
-          updated_at timestamptz DEFAULT now()
-        );
-        CREATE INDEX IF NOT EXISTS ix_sample_point_ledger_window
-          ON str_aux.sample_point_ledger (window_label, sample_ts DESC);
-        CREATE INDEX IF NOT EXISTS ix_sample_point_ledger_user
-          ON str_aux.sample_point_ledger (user_id, window_label, sample_ts DESC);
-      END IF;
-    END
-    $DDL$;
+async function fetchLedger(windowKey: SamplingWindowKey, badge: string, userId: string | null): Promise<LedgerRow[]> {
+  const exists = await sql<{ present: boolean }>`
+    SELECT to_regclass('str_aux.markers_80s') IS NOT NULL AS present
+  `;
+  if (!exists[0]?.present) return [];
+
+  return sql<LedgerRow>`
+    SELECT symbol,
+           marker_start,
+           marker_end,
+           points_count,
+           created_at
+      FROM str_aux.markers_80s
+     WHERE badge = ${badge}
+       AND (${userId}::uuid IS NULL OR user_id = ${userId}::uuid OR user_id IS NULL)
+     ORDER BY marker_start DESC NULLS LAST, created_at DESC
+     LIMIT 8
   `;
 }
 
-async function fetchLedger(windowKey: SamplingWindowKey, userId: string | null): Promise<LedgerRow[]> {
+async function fetchPointRows(windowKey: SamplingWindowKey, badge: string, userId: string | null) {
   const exists = await sql<{ present: boolean }>`
-    SELECT to_regclass('str_aux.sample_point_ledger') IS NOT NULL AS present
+    SELECT to_regclass('str_aux.points_10s') IS NOT NULL AS present
   `;
-  if (exists[0]?.present) {
-    const rows = await sql<LedgerRow>`
-      SELECT
-        id,
-        symbol,
-        window_label,
-        sample_ts,
-        last_tick_ts,
-        drift_ms,
-        jitter_ms,
-        produced_rows,
-        status,
-        last_error,
-        cycle_id,
-        marker_id,
-        bytes_processed,
-        rows_processed,
-        updated_at
-      FROM str_aux.sample_point_ledger
-      WHERE window_label = ${windowKey}
-        AND (${userId}::uuid IS NULL OR user_id = ${userId}::uuid OR user_id IS NULL)
-      ORDER BY sample_ts DESC NULLS LAST, updated_at DESC
-      LIMIT 8
-    `;
-    return rows;
-  }
+  if (!exists[0]?.present) return [];
 
-  const hasCycles = await sql<{ present: boolean }>`
-    SELECT to_regclass('str_aux.cycles_40s') IS NOT NULL AS present
+  return sql<{
+    symbol: string | null;
+    sample_ts: string | null;
+    bids_count: number | null;
+    asks_count: number | null;
+    bytes: number | null;
+  }>`
+    SELECT
+      symbol,
+      ts AS sample_ts,
+      CASE
+        WHEN jsonb_typeof(point->'book'->'bids') = 'array'
+          THEN jsonb_array_length(point->'book'->'bids')
+        ELSE NULL
+      END AS bids_count,
+      CASE
+        WHEN jsonb_typeof(point->'book'->'asks') = 'array'
+          THEN jsonb_array_length(point->'book'->'asks')
+        ELSE NULL
+      END AS asks_count,
+      octet_length(point::text) AS bytes
+    FROM str_aux.points_10s
+    WHERE badge = ${badge}
+      AND ts >= now() - (${WINDOW_SECONDS[windowKey]}::text || ' seconds')::interval
+      AND (${userId}::uuid IS NULL OR user_id = ${userId}::uuid OR user_id IS NULL)
+    ORDER BY ts DESC
+    LIMIT 8
   `;
-  if (hasCycles[0]?.present) {
-    const fallback = await sql<LedgerRow>`
-      SELECT
-        NULL::text AS id,
-        symbol,
-        ${windowKey}::text AS window_label,
-        cycle_start AS sample_ts,
-        updated_at AS last_tick_ts,
-        NULL::int AS drift_ms,
-        NULL::int AS jitter_ms,
-        NULL::int AS produced_rows,
-        'unknown'::text AS status,
-        NULL::text AS last_error,
-        NULL::text AS cycle_id,
-        NULL::text AS marker_id,
-        NULL::bigint AS bytes_processed,
-        NULL::int AS rows_processed,
-        updated_at
-      FROM str_aux.cycles_40s
-      WHERE (${userId}::uuid IS NULL OR user_id = ${userId}::uuid OR user_id IS NULL)
-      ORDER BY cycle_start DESC
-      LIMIT 8
-    `;
-    return fallback;
-  }
-
-  return [];
 }
 
 export async function GET(
@@ -196,13 +167,11 @@ export async function GET(
     resolvedFromSessionMap: (resolved.session as any)?.resolvedFromSessionMap ?? false,
   });
 
-  await ensureLedgerTable();
-
-  const samplesPresent = await sql<{ present: boolean }>`
-    SELECT to_regclass('str_aux.samples_5s') IS NOT NULL AS present
+  const pointsPresent = await sql<{ present: boolean }>`
+    SELECT to_regclass('str_aux.points_10s') IS NOT NULL AS present
   `;
 
-  const sampleAgg = samplesPresent[0]?.present
+  const sampleAgg = pointsPresent[0]?.present
     ? (
         await sql<{
           first_ts: string | null;
@@ -213,15 +182,53 @@ export async function GET(
             MIN(ts) AS first_ts,
             MAX(ts) AS last_ts,
             COUNT(*)::bigint AS samples
-          FROM str_aux.samples_5s
-          WHERE ts >= now() - (${windowSeconds}::text || ' seconds')::interval
+          FROM str_aux.points_10s
+          WHERE badge = ${badge}
+            AND ts >= now() - (${windowSeconds}::text || ' seconds')::interval
             AND (${userId}::uuid IS NULL OR user_id = ${userId}::uuid OR user_id IS NULL)
         `
       )[0]
     : { first_ts: null, last_ts: null, samples: 0 };
 
+  const modelAgg = pointsPresent[0]?.present
+    ? (
+        await sql<{
+          first_ts: string | null;
+          last_ts: string | null;
+          samples: number | null;
+          avg_bids: number | null;
+          avg_asks: number | null;
+          avg_bytes: number | null;
+        }>`
+          SELECT
+            MIN(ts) AS first_ts,
+            MAX(ts) AS last_ts,
+            COUNT(*)::bigint AS samples,
+            AVG(
+              CASE
+                WHEN jsonb_typeof(point->'book'->'bids') = 'array'
+                  THEN jsonb_array_length(point->'book'->'bids')
+                ELSE NULL
+              END
+            )::numeric AS avg_bids,
+            AVG(
+              CASE
+                WHEN jsonb_typeof(point->'book'->'asks') = 'array'
+                  THEN jsonb_array_length(point->'book'->'asks')
+                ELSE NULL
+              END
+            )::numeric AS avg_asks,
+            AVG(octet_length(point::text))::numeric AS avg_bytes
+          FROM str_aux.points_10s
+          WHERE badge = ${badge}
+            AND ts >= now() - (${windowSeconds}::text || ' seconds')::interval
+            AND (${userId}::uuid IS NULL OR user_id = ${userId}::uuid OR user_id IS NULL)
+        `
+      )[0]
+    : { first_ts: null, last_ts: null, samples: 0, avg_bids: null, avg_asks: null, avg_bytes: null };
+
   const windowsPresent = await sql<{ present: boolean }>`
-    SELECT to_regclass('str_aux.windows') IS NOT NULL AS present
+    SELECT to_regclass('str_aux.windows_40m') IS NOT NULL AS present
   `;
 
   const windowAgg = windowsPresent[0]?.present
@@ -229,62 +236,64 @@ export async function GET(
         await sql<{
           last_window_start: string | null;
           last_window_update: string | null;
-          cycles: number | null;
+          markers: number | null;
         }>`
           SELECT
             MAX(window_start) AS last_window_start,
-            MAX(updated_at) AS last_window_update,
-            SUM(cycles_count)::bigint AS cycles
-          FROM str_aux.windows
-          WHERE window_label = ${windowKey}
+            MAX(created_at) AS last_window_update,
+            SUM(markers_count)::bigint AS markers
+          FROM str_aux.windows_40m
+          WHERE badge = ${badge}
+            AND window_label = ${windowKey}
             AND (${userId}::uuid IS NULL OR user_id = ${userId}::uuid OR user_id IS NULL)
         `
       )[0]
-    : { last_window_start: null, last_window_update: null, cycles: null };
+    : { last_window_start: null, last_window_update: null, markers: null };
 
-  const ledgerRows = await fetchLedger(windowKey, userId);
+  const ledgerRows = await fetchLedger(windowKey, badge, userId);
+  const binningRows = await fetchPointRows(windowKey, badge, userId);
 
-  const expectedSamples = Math.round(windowSeconds / 5);
+  const expectedSamples = Math.round(windowSeconds / POINT_SECONDS);
   const actualSamples = Number(sampleAgg?.samples ?? 0);
   const coveragePct = expectedSamples > 0 ? Math.max(0, Math.min(100, (actualSamples / expectedSamples) * 100)) : 0;
 
   const nowMs = Date.now();
   const lastSampleTsMs = sampleAgg?.last_ts ? new Date(sampleAgg.last_ts).getTime() : null;
   const lagMs = lastSampleTsMs ? Math.max(0, nowMs - lastSampleTsMs) : null;
+  const modelSamples = Number(modelAgg?.samples ?? 0);
+  const modelCoveragePct = expectedSamples > 0 ? Math.max(0, Math.min(100, (modelSamples / expectedSamples) * 100)) : 0;
+  const lastModelTsMs = modelAgg?.last_ts ? new Date(modelAgg.last_ts).getTime() : null;
+  const modelLagMs = lastModelTsMs ? Math.max(0, nowMs - lastModelTsMs) : null;
 
   const ledger = ledgerRows.map((row) => {
-    const statusRaw = (row.status ?? "").toUpperCase();
-    const status =
-      statusRaw === "OK" || statusRaw === "WARN" || statusRaw === "STALE" || statusRaw === "ERROR" || statusRaw === "GAP"
-        ? statusRaw
-        : "UNKNOWN";
+    const markerId = row.marker_start ? `${row.symbol ?? "sym"}:${row.marker_start}` : null;
     return {
       symbol: row.symbol,
-      sampleTs: row.sample_ts,
-      lastTickTs: row.last_tick_ts,
-      producedRows: row.produced_rows ?? row.rows_processed ?? null,
-      driftMs: row.drift_ms,
-      jitterMs: row.jitter_ms,
-      status,
-      lastError: row.last_error,
-      cycleId: row.cycle_id,
-      markerId: row.marker_id,
-      bytesProcessed: row.bytes_processed,
-      rowsProcessed: row.rows_processed,
-      updatedAt: row.updated_at,
+      sampleTs: row.marker_start,
+      lastTickTs: row.marker_end,
+      producedRows: row.points_count ?? null,
+      driftMs: null,
+      jitterMs: null,
+      status: row.points_count === MARKER_SAMPLES ? "OK" : "GAP",
+      lastError: null,
+      cycleId: null,
+      markerId,
+      bytesProcessed: null,
+      rowsProcessed: row.points_count ?? null,
+      updatedAt: row.created_at,
     };
   });
 
   const symbols = Array.from(new Set(ledger.map((l) => l.symbol).filter(Boolean))) as string[];
 
   const marker = {
-    markerId: ledger.find((l) => l.markerId)?.markerId ?? (windowAgg?.last_window_start ? `win:${windowAgg.last_window_start}` : null),
-    cycleId: ledger.find((l) => l.cycleId)?.cycleId ?? null,
+    markerId: ledger[0]?.markerId ?? (windowAgg?.last_window_start ? `win:${windowAgg.last_window_start}` : null),
+    cycleId: null,
     startTs: windowAgg?.last_window_start ?? sampleAgg?.first_ts ?? null,
     lastUpdateTs: windowAgg?.last_window_update ?? sampleAgg?.last_ts ?? null,
     symbols,
-    rowsProcessed: windowAgg?.cycles ?? ledger[0]?.rowsProcessed ?? null,
-    bytesProcessed: ledger[0]?.bytesProcessed ?? null,
+    rowsProcessed: windowAgg?.markers ?? ledger[0]?.rowsProcessed ?? null,
+    bytesProcessed: null,
   };
 
   const body: SamplingAudit = {
@@ -298,6 +307,26 @@ export async function GET(
       actualSamples,
       coveragePct,
       lagMs,
+    },
+    binning: {
+      summary: {
+        firstSampleTs: modelAgg?.first_ts ?? null,
+        lastSampleTs: modelAgg?.last_ts ?? null,
+        expectedSamples,
+        actualSamples: modelSamples,
+        coveragePct: modelCoveragePct,
+        lagMs: modelLagMs,
+        avgBids: modelAgg?.avg_bids ?? null,
+        avgAsks: modelAgg?.avg_asks ?? null,
+        avgBytes: modelAgg?.avg_bytes ?? null,
+      },
+      rows: binningRows.map((row) => ({
+        symbol: row.symbol,
+        sampleTs: row.sample_ts,
+        bidsCount: row.bids_count,
+        asksCount: row.asks_count,
+        bytes: row.bytes,
+      })),
     },
     ledger,
     marker,

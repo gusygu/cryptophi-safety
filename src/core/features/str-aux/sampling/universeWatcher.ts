@@ -1,30 +1,12 @@
 import { query } from "@/core/db/db_server";
 import { fetchOrderBook } from "@/core/sources/binance";
-import { ingestOrderBookTick } from "./buckets";
+import { DEFAULT_DEPTH } from "@/lib/str-aux/obConstants";
 import { DEFAULT_SAMPLER_CONFIG } from "./utils";
+import { buildSamplingPointFromSnapshot, getSamplingStore } from "./store";
 
 const DEFAULT_REFRESH_MS = Number(process.env.STR_SAMPLER_REFRESH_MS ?? 60_000);
-const DEFAULT_POLL_MS = Number(
-  process.env.STR_SAMPLER_POLL_MS ?? DEFAULT_SAMPLER_CONFIG.pointIntervalMs ?? 5_000
-);
-const DEPTH_OPTIONS = [5, 10, 20, 50, 100, 500, 1000] as const;
-
-function resolveDepth(value: number | undefined): (typeof DEPTH_OPTIONS)[number] {
-  let depth = Number(value ?? 50);
-  if (!Number.isFinite(depth)) depth = 50;
-  let closest: (typeof DEPTH_OPTIONS)[number] = DEPTH_OPTIONS[0];
-  let minDelta = Math.abs(depth - closest);
-  for (const option of DEPTH_OPTIONS) {
-    const delta = Math.abs(depth - option);
-    if (delta < minDelta) {
-      minDelta = delta;
-      closest = option;
-    }
-  }
-  return closest;
-}
-
-const DEPTH_LIMIT = resolveDepth(Number(process.env.STR_SAMPLER_DEPTH));
+const DEFAULT_POLL_MS = DEFAULT_SAMPLER_CONFIG.pointIntervalMs;
+const DEPTH_LIMIT = DEFAULT_DEPTH;
 
 class SymbolSampler {
   private timer?: NodeJS.Timeout;
@@ -50,15 +32,30 @@ class SymbolSampler {
     try {
       const snapshot = await fetchOrderBook(this.symbol, DEPTH_LIMIT);
       if (snapshot?.depth) {
-        await ingestOrderBookTick({
-          symbol: this.symbol,
-          bids: snapshot.depth.bids ?? [],
-          asks: snapshot.depth.asks ?? [],
-          ts: snapshot.ts ?? Date.now(),
-          mid: snapshot.mid,
-          bestBid: snapshot.bestBid,
-          bestAsk: snapshot.bestAsk,
-        });
+        const bids = snapshot.depth.bids ?? [];
+        const asks = snapshot.depth.asks ?? [];
+        if (bids.length < DEPTH_LIMIT || asks.length < DEPTH_LIMIT) {
+          console.warn("[str-aux sampler] depth too shallow", this.symbol, {
+            bids: bids.length,
+            asks: asks.length,
+          });
+          return;
+        }
+        const store = getSamplingStore();
+        const point = buildSamplingPointFromSnapshot(
+          {
+            symbol: this.symbol,
+            ts: snapshot.ts ?? Date.now(),
+            depth: { bids, asks },
+            mid: snapshot.mid,
+            bestBid: snapshot.bestBid,
+            bestAsk: snapshot.bestAsk,
+            bidVolume: snapshot.bidVol,
+            askVolume: snapshot.askVol,
+          },
+          store.config,
+        );
+        await store.collect(this.symbol, { force: true, point });
       }
     } catch (err) {
       console.warn("[str-aux sampler] orderbook poll failed", this.symbol, err);
@@ -127,6 +124,7 @@ class UniverseSampler {
       `SELECT symbol::text AS symbol
          FROM settings.coin_universe
         WHERE COALESCE(enabled,true) = true
+          AND quote_asset = 'USDT'
      ORDER BY sort_order NULLS LAST, symbol`
     );
     return rows.map((row) => row.symbol.trim().toUpperCase()).filter(Boolean);

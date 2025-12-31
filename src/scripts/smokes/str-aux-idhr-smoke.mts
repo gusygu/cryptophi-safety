@@ -24,8 +24,8 @@ type SampleRow = { ts: string; mid: number | null };
 async function fetchMids(symbol: string): Promise<SampleRow[]> {
   const { rows } = await pool.query<SampleRow>(
     `
-    select ts, mid
-      from str_aux.samples_5s
+    select ts, (point->>'mid')::numeric as mid
+      from str_aux.points_10s
      where symbol = $1
      order by ts desc
      limit $2
@@ -50,7 +50,7 @@ async function main() {
   console.log(`[smoke:idhr] symbol=${SYMBOL} limit=${LIMIT}`);
   const rows = await fetchMids(SYMBOL);
   if (!rows.length) {
-    console.error(`[smoke:idhr] no samples in str_aux.samples_5s for ${SYMBOL}`);
+    console.error(`[smoke:idhr] no samples in str_aux.points_10s for ${SYMBOL}`);
     process.exit(1);
   }
   const points = buildPoints(rows);

@@ -43,7 +43,7 @@ type VectorRow = {
 
 export default function StrAuxClient({
   symbols = [],
-  win = '30m',
+  win = '40m',
   bins = 256,
   base: baseOverride,
 }: Props) {
@@ -78,7 +78,6 @@ export default function StrAuxClient({
   const [stats, setStats] = useState<Record<string, any>>({});
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [storeReady, setStoreReady] = useState(false);
   const [page, setPage] = useState(0);
 
   useEffect(() => {
@@ -108,7 +107,6 @@ export default function StrAuxClient({
 
         setVectors(vData);
         setStats(sOut);
-        setStoreReady(true);
       })
       .catch((e: any) => setErrorMsg(e.message || 'Error loading data'))
       .finally(() => setLoading(false));
@@ -152,15 +150,15 @@ export default function StrAuxClient({
         )}
       </div>
 
-      {loading && <div className="opacity-70">Loading…</div>}
+      {loading && <div className="opacity-70">Loading...</div>}
       {errorMsg && <div className="text-amber-400">{errorMsg}</div>}
 
       {!loading && !errorMsg && (
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
           {visibleSymbols.map((sym) => (
             <div key={sym} className="rounded-2xl p-4 border border-indigo-500/30 bg-[#0d0d15] shadow-sm">
-              {renderHeaderSection(sym, stats[sym], vectors[sym], storeReady, win)}
-              {renderMetricsSection(stats[sym])}
+              {renderHeaderSection(sym, stats[sym], vectors[sym], win)}
+              {renderMetricsSection(stats[sym], win)}
               <div className="mt-3 border-t border-indigo-900/30 pt-3">{renderVectorSection(vectors[sym])}</div>
               {(() => {
                 const streams = resolveStreams(stats[sym]);
@@ -202,18 +200,20 @@ function renderHeaderSection(
   symbol: string,
   statsEntry: any,
   vectorsEntry: VectorRow | undefined,
-  storeReady: boolean,
   windowKey: string
 ) {
   if (!statsEntry && !vectorsEntry) {
     return <div className="text-sm text-amber-400">No data available for {symbol}.</div>;
   }
 
-  const error = statsEntry?.error ?? null;
-  const lastTs = statsEntry?.lastUpdateTs ?? statsEntry?.meta?.lastUpdateTs ?? null;
-  const lastUpdate = lastTs ? new Date(Number(lastTs)).toLocaleTimeString() : 'n/a';
-  const shiftInfo = statsEntry?.shifts ?? {};
+  const statusMessage = statsEntry
+    ? describeStatsStatus(statsEntry, windowKey)
+    : `Waiting for a full ${windowKey} sampling window.`;
+  const lastTs = statsEntry?.diagnostics?.asOf ?? null;
+  const lastUpdate = lastTs ? new Date(lastTs).toLocaleTimeString() : 'n/a';
   const samples = vectorsEntry?.samples ?? '-';
+  const markers = statsEntry?.diagnostics?.markerCount ?? '-';
+  const samplerState = statsEntry?.status ?? 'warming';
 
   return (
     <div className="flex flex-wrap gap-6 mb-6 items-center justify-between">
@@ -227,8 +227,8 @@ function renderHeaderSection(
           <div>{lastUpdate}</div>
         </div>
         <div>
-          <div className="text-xs uppercase opacity-70">Shifts</div>
-          <div>{shiftInfo?.nShifts ?? 0}</div>
+          <div className="text-xs uppercase opacity-70">Markers</div>
+          <div>{markers}</div>
         </div>
         <div>
           <div className="text-xs uppercase opacity-70">Samples</div>
@@ -236,41 +236,40 @@ function renderHeaderSection(
         </div>
         <div>
           <div className="text-xs uppercase opacity-70">Sampler</div>
-          <div>{storeReady ? 'running' : 'warming'}</div>
+          <div>{samplerState}</div>
         </div>
       </div>
-      {error && (
-        <div className="text-amber-400 text-sm w-full">{describeStatsError(error, windowKey)}</div>
+      {statusMessage && (
+        <div className="text-amber-400 text-sm w-full">{statusMessage}</div>
       )}
     </div>
   );
 }
 
-function renderMetricsSection(statsEntry: any) {
+function renderMetricsSection(statsEntry: any, windowKey: string) {
   if (!statsEntry) {
     return <div className="text-sm text-amber-400">Waiting for stats.</div>;
   }
 
-  const cards = statsEntry.cards ?? {};
-  const stats = statsEntry.stats ?? {};
-  const gfm = stats?.gfmAbs ?? statsEntry.gfmDelta?.anchorPrice;
-  const gfmPct = statsEntry.gfmDelta?.absPct ?? stats?.deltaGfmPct;
-  const price = cards?.live?.benchmark ?? stats?.last;
-  const pctDrv = cards?.live?.pct_drv ?? statsEntry?.streams?.pct_drv?.cur;
-  const opening = cards?.opening?.benchmark ?? stats?.opening;
-  const ranges = statsEntry.sessionStats ?? statsEntry.extrema ?? {};
-  const bfm = stats?.bfm01 ?? statsEntry?.stats?.bfm01;
-  const refBfm = stats?.refBfm01;
-  const deltaBfm = stats?.deltaBfmPct ?? (stats?.deltaBfm01 != null ? stats.deltaBfm01 * 100 : null);
+  if (statsEntry?.status !== "ready") {
+    return (
+      <div className="text-sm text-amber-400">
+        {describeStatsStatus(statsEntry, windowKey)}
+      </div>
+    );
+  }
 
+  const metrics = statsEntry;
   const metricDefs = [
-    { label: 'GFM', value: formatMaybe(gfm), hint: `${formatMaybe(gfmPct, 2)}%` },
-    { label: 'BFM', value: formatMaybe(bfm, 3), hint: `ref ${formatMaybe(refBfm, 3)} (${formatMaybe(deltaBfm, 2)}%)` },
-    { label: 'Benchmark', value: formatMaybe(price), hint: `${formatMaybe(cards?.live?.pct24h, 2)}% 24h` },
-    { label: 'Drv', value: formatMaybe(pctDrv, 3), hint: 'session drift' },
-    { label: 'Opening', value: formatMaybe(opening), hint: 'session' },
-    { label: 'Min', value: formatMaybe(ranges.priceMin ?? ranges.benchPctMin, 4), hint: 'session low' },
-    { label: 'Max', value: formatMaybe(ranges.priceMax ?? ranges.benchPctMax, 4), hint: 'session high' },
+    { label: 'AMP', value: formatMaybe(metrics.amp_1000, 1), hint: '0-1000' },
+    { label: 'VOLT', value: formatMaybe(metrics.volt_1000, 1), hint: '0-1000' },
+    { label: 'DISR', value: formatMaybe(metrics.disruptionInstant, 2), hint: '0-100' },
+    { label: 'REG', value: formatMaybe(metrics.regime_energy_50, 2), hint: '0-50' },
+    { label: 'EFF', value: formatMaybe(metrics.efficiency_O, 3), hint: '0-1' },
+    { label: 'INERT', value: formatMaybe(metrics.inertia, 3), hint: '-1..1' },
+    { label: 'Sigma', value: formatMaybe(metrics.sigma, 6), hint: 'robust' },
+    { label: 'zAbs', value: formatMaybe(metrics.zAbs, 6), hint: 'orders-conditioned' },
+    { label: 'BFM', value: formatMaybe(metrics.BFM, 6), hint: 'volume-conditioned' },
   ];
 
   return (
@@ -562,15 +561,25 @@ function formatMaybe(value: any, fractionDigits = 4): string {
   return num.toFixed(fractionDigits);
 }
 
-function describeStatsError(error: string, windowKey: string) {
-  if (!error) return '';
-  if (error === 'insufficient_window') {
+function describeStatsStatus(entry: any, windowKey: string) {
+  const status = entry?.status ?? 'warming';
+  if (status === 'collecting') {
+    const markers = Number(entry?.diagnostics?.markerCount ?? 0);
+    const target = Number(entry?.diagnostics?.targetMarkers ?? 0);
+    if (markers > 0 && target > 0) {
+      return `Partial window: ${markers}/${target} markers collected.`;
+    }
     return `Waiting for a full ${windowKey} sampling window.`;
   }
-  if (error === 'no_points') {
-    return 'No recent sampling points yet.';
+  if (status === 'warning') {
+    return 'Metrics incomplete; sampling may be degraded.';
   }
-  return error;
+  if (status === 'partial') {
+    const markers = Number(entry?.diagnostics?.markerCount ?? 0);
+    const target = Number(entry?.diagnostics?.targetMarkers ?? 0);
+    return `Partial window: ${markers}/${target} markers collected.`;
+  }
+  return '';
 }
 
 function normalizeVectorRows(data: any, win: string, bins: number): VectorRow[] {
@@ -634,3 +643,4 @@ function coerceVectorPayload(entry: any): VectorRow['payload'] {
   }
   return payload;
 }
+

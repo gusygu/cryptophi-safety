@@ -20,6 +20,7 @@ import {
 import { upsertSessionCoinUniverse } from "@/lib/settings/coin-universe";
 import { requireUserSession } from "@/app/(server)/auth/session";
 import { withDbContext } from "@/core/db/pool_server";
+import { resolveEffectiveSessionEmail } from "@/lib/auth/sessionEmail";
 
 type SearchParams =
   | Promise<URLSearchParams | Record<string, string | string[] | undefined> | null | undefined>
@@ -38,16 +39,9 @@ const getParamValue = (params: Awaited<SearchParams>, key: string): string => {
   return Array.isArray(v) ? v[0] : v || "";
 };
 // ---------- helpers ----------
-const DEV_SESSION_EMAIL =
-  process.env.NEXT_PUBLIC_DEV_SESSION_EMAIL ||
-  process.env.DEV_SESSION_EMAIL ||
-  (process.env.NODE_ENV !== "production" ? "demo@local.dev" : "");
-
-function ensureLoginEmail(sessionVal: string | undefined | null): string {
-  const raw = sessionVal || "";
-  const email = raw.split("|")[0]?.trim();
-  if (email) return email.toLowerCase();
-  if (DEV_SESSION_EMAIL) return String(DEV_SESSION_EMAIL).toLowerCase();
+async function requireEffectiveEmail(): Promise<{ email: string; source: string; usedDevFallback: boolean }> {
+  const resolved = await resolveEffectiveSessionEmail();
+  if (resolved.email) return resolved;
   redirect("/auth?err=login+required");
 }
 
@@ -95,8 +89,7 @@ async function redirectWithBadge(path: string) {
 // ---------- server actions ----------
 export async function saveProfileAction(form: FormData): Promise<void> {
   "use server";
-  const jar = await cookies();
-  const email = ensureLoginEmail(jar.get("session")?.value);
+  const { email } = await requireEffectiveEmail();
 
   const nickname = String(form.get("nickname") || "").trim();
   const timezone = String(form.get("timezone") || "").trim();
@@ -108,8 +101,7 @@ export async function saveProfileAction(form: FormData): Promise<void> {
 
 export async function addWalletAction(form: FormData): Promise<void> {
   "use server";
-  const jar = await cookies();
-  const email = ensureLoginEmail(jar.get("session")?.value);
+  const { email } = await requireEffectiveEmail();
 
   const wallet: Wallet = {
     id: crypto.randomUUID(),
@@ -128,8 +120,7 @@ export async function addWalletAction(form: FormData): Promise<void> {
 
 export async function deleteWalletAction(form: FormData): Promise<void> {
   "use server";
-  const jar = await cookies();
-  const email = ensureLoginEmail(jar.get("session")?.value);
+  const { email } = await requireEffectiveEmail();
 
   const id = String(form.get("walletId") || "");
   removeWallet(email, id);
@@ -140,7 +131,7 @@ export async function deleteWalletAction(form: FormData): Promise<void> {
 export async function saveUniverseAction(form: FormData): Promise<void> {
   "use server";
   const jar = await cookies();
-  const email = ensureLoginEmail(jar.get("session")?.value);
+  await requireEffectiveEmail();
   const session = await requireUserSession();
   const badge = resolveBadgeFromCookies(jar);
 
@@ -244,8 +235,7 @@ async function setAll(
 
 export async function saveTimingAction(form: FormData): Promise<void> {
   "use server";
-  const jar = await cookies();
-  ensureLoginEmail(jar.get("session")?.value);
+  await requireEffectiveEmail();
 
   const app = await getAppSettings();
 
@@ -285,8 +275,7 @@ export async function saveTimingAction(form: FormData): Promise<void> {
 
 export async function saveParamsAction(form: FormData): Promise<void> {
   "use server";
-  const jar = await cookies();
-  const email = ensureLoginEmail(jar.get("session")?.value);
+  const { email } = await requireEffectiveEmail();
 
   // NOTE: coinUniverse REMOVED here to avoid duplication — it lives under Universe card now
   const cadenceSec = safeNum(form.get("cadenceSec"), 40);
@@ -321,9 +310,14 @@ export default async function SettingsPage({
   searchParams?: SearchParams;
   params?: Promise<{ badge?: string }> | { badge?: string };
 }) {
-  const resolvedRouteParams = params instanceof Promise ? await params : params;
-  const session = await requireUserSession(resolvedRouteParams?.badge);
-  const email = session.email;
+  const resolved = await resolveEffectiveSessionEmail();
+  const email = resolved.email;
+  if (!email) {
+    redirect("/auth?err=login_required");
+  }
+  const isAuthed = resolved.source === "auth" || resolved.source === "cookie";
+  const isDevFallback = resolved.source === "dev";
+  const sessionLabel = isDevFallback ? "DEV MODE session" : "Session email";
 
   const s: UserSettings = getUserSettings(email);
   const app = await getAppSettings();
@@ -351,9 +345,17 @@ export default async function SettingsPage({
         <div className="mx-auto max-w-[1100px] space-y-6">
           <header className="flex items-center justify-between">
             <h1 className="text-xl font-semibold tracking-tight">Settings</h1>
-            <div className="text-xs text-slate-400">
-              Signed in as <span className="font-mono">{email}</span>
-            </div>
+            {isAuthed ? (
+              <div className="text-xs text-slate-400">
+                Signed in as <span className="font-mono">{email}</span>
+              </div>
+            ) : isDevFallback ? (
+              <div className="text-xs text-amber-300">
+                Dev mode session <span className="font-mono">{email}</span>
+              </div>
+            ) : (
+              <div className="text-xs text-amber-300">Sign in required</div>
+            )}
           </header>
 
           {/* feedback toasts */}
@@ -596,8 +598,18 @@ export default async function SettingsPage({
             </form>
           </section>
 
-          {/* Binance API Link card (unchanged) */}
-          <BinanceLinkCard sessionEmail={email} />
+          {/* Binance API Link card */}
+          {isAuthed || isDevFallback ? (
+            <BinanceLinkCard sessionEmail={email} sessionLabel={sessionLabel} />
+          ) : (
+            <section className="cp-card">
+              <div className="mb-2 text-sm font-semibold">Binance API Link</div>
+              <p className="text-xs cp-subtle">Sign in to link your Binance account.</p>
+              <a className="btn btn-emerald mt-3 inline-flex text-xs" href="/auth">
+                Sign in
+              </a>
+            </section>
+          )}
 
           {/* WALLETS */}
           <section className="rounded-xl border border-white/10 bg-white/[0.04] backdrop-blur-md p-4 shadow-sm">

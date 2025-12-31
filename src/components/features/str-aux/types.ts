@@ -1,3 +1,5 @@
+import type { StrAuxCoinOut } from "@/core/features/str-aux/types";
+
 export type ShiftStamp = {
   ts: number;
   price: number;
@@ -65,44 +67,6 @@ export type StrAuxMeta = {
   uiEpoch?: number;
   epsPct?: number;
   kCycles?: number;
-};
-
-export type StrAuxCoinOut = {
-  ok: boolean;
-  window?: string;
-  n?: number;
-  cards?: StrAuxCards;
-  stats?: StrAuxStats;
-  fm?: {
-    sigma?: number;
-    zAbs?: number;
-    inertia?: { static?: number; growth?: number; total?: number; face?: 'static' | 'growth' };
-    amp?: number;
-    volt?: number;
-    efficiency?: number;
-    nuclei?: { binIndex: number }[];
-  };
-  hist?: { counts: number[] };
-  streams?: StreamsSnapshot;
-  shifts?: {
-    nShifts?: number;
-    latestTs?: number;
-    counts?: number[];
-    shiftstamp?: boolean[];
-    streak?: number;
-    totalCycles?: number;
-    deltaPct?: number | null;
-    openingGfm?: number | null;
-    refGfm?: number | null;
-    latestGfm?: number | null;
-    epsilonPct?: number | null;
-    windowSize?: number | null;
-  };
-  shift_stamp?: boolean;
-  extrema?: StrAuxExtrema;
-  meta?: StrAuxMeta;
-  lastUpdateTs?: number;
-  error?: string;
 };
 
 export type PairAvailability = {

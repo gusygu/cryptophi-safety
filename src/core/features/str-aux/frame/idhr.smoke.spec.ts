@@ -13,8 +13,8 @@ type Row = { ts: string; mid: number | null };
 
 async function loadSamples(): Promise<Row[]> {
   const { rows } = await query<Row>(
-    `select ts, (density->>'mid')::numeric as mid
-       from str_aux.samples_5s_model
+    `select ts, (point->>'mid')::numeric as mid
+       from str_aux.points_10s
       where symbol = $1
       order by ts desc
       limit $2`,

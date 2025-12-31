@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 export type BinanceLinkCardProps = {
-  sessionEmail: string;
+  sessionEmail: string | null;
+  sessionLabel?: string;
 };
 
 type WalletResponse = {
@@ -26,6 +27,7 @@ type LinkState = {
   linkedAt: string | null;
   error: string | null;
   note: string | null;
+  signedOut: boolean;
 };
 
 const initialState: LinkState = {
@@ -36,9 +38,10 @@ const initialState: LinkState = {
   linkedAt: null,
   error: null,
   note: null,
+  signedOut: false,
 };
 
-export default function BinanceLinkCard({ sessionEmail }: BinanceLinkCardProps) {
+export default function BinanceLinkCard({ sessionEmail, sessionLabel }: BinanceLinkCardProps) {
   const [state, setState] = useState<LinkState>({ ...initialState, sessionEmail });
   const [apiKey, setApiKey] = useState("");
   const [apiSecret, setApiSecret] = useState("");
@@ -56,8 +59,9 @@ export default function BinanceLinkCard({ sessionEmail }: BinanceLinkCardProps) 
           sessionEmail: null,
           keyHint: null,
           linkedAt: null,
-          error: "Sign in again to link your Binance account.",
+          error: null,
           note: null,
+          signedOut: true,
         });
         return;
       }
@@ -70,6 +74,7 @@ export default function BinanceLinkCard({ sessionEmail }: BinanceLinkCardProps) 
           linkedAt: null,
           error: data?.error ?? "Unable to load wallet link.",
           note: null,
+          signedOut: false,
         });
         return;
       }
@@ -83,6 +88,7 @@ export default function BinanceLinkCard({ sessionEmail }: BinanceLinkCardProps) 
           linkedAt: data.linkedAt ?? null,
           error: null,
           note: data.warn ?? null,
+          signedOut: false,
         });
       } else {
         setState({
@@ -93,6 +99,7 @@ export default function BinanceLinkCard({ sessionEmail }: BinanceLinkCardProps) 
           linkedAt: null,
           error: null,
           note: data.warn ?? null,
+          signedOut: false,
         });
       }
     } catch (error) {
@@ -105,6 +112,7 @@ export default function BinanceLinkCard({ sessionEmail }: BinanceLinkCardProps) 
         linkedAt: null,
         error: message,
         note: null,
+        signedOut: false,
       });
     }
   }, [sessionEmail]);
@@ -131,6 +139,11 @@ export default function BinanceLinkCard({ sessionEmail }: BinanceLinkCardProps) 
         body: JSON.stringify({ apiKey: apiKey.trim(), apiSecret: apiSecret.trim() }),
       });
       const data = (await res.json().catch(() => null)) as WalletResponse | null;
+      if (res.status === 401 || data?.error === "Not signed in") {
+        setState((prev) => ({ ...prev, status: "idle", signedOut: true }));
+        setFlash("Sign in to link your Binance account.");
+        return;
+      }
       if (!data?.ok) {
         const message = data?.error ?? `HTTP ${res.status}`;
         setState((prev) => ({ ...prev, status: "idle", error: message }));
@@ -154,6 +167,11 @@ export default function BinanceLinkCard({ sessionEmail }: BinanceLinkCardProps) 
     try {
       const res = await fetch("/api/settings/wallet", { method: "DELETE" });
       const data = (await res.json().catch(() => null)) as WalletResponse | null;
+      if (res.status === 401 || data?.error === "Not signed in") {
+        setState((prev) => ({ ...prev, status: "idle", signedOut: true }));
+        setFlash("Sign in to unlink your Binance account.");
+        return;
+      }
       if (!data?.ok) {
         const message = data?.error ?? `HTTP ${res.status}`;
         setState((prev) => ({ ...prev, status: "idle", error: message }));
@@ -170,14 +188,14 @@ export default function BinanceLinkCard({ sessionEmail }: BinanceLinkCardProps) 
   }, [loadWallet]);
 
   const busy = state.status === "loading" || state.status === "linking" || state.status === "unlinking";
-  const activeEmail = state.sessionEmail ?? sessionEmail;
+  const activeEmail = state.signedOut ? null : (state.sessionEmail ?? sessionEmail);
 
   return (
     <section className="cp-card">
       <div className="mb-3 flex flex-col gap-1">
         <div className="text-sm font-semibold">Binance API Link</div>
         <div className="text-xs cp-subtle">
-          Session email: <span className="font-mono">{activeEmail ?? "n/a"}</span>
+          {sessionLabel ?? "Session email"}: <span className="font-mono">{activeEmail ?? "n/a"}</span>
         </div>
         <div className="text-xs cp-subtle">
           Provide a read-only API key pair to sync balances with your login profile.
@@ -199,7 +217,14 @@ export default function BinanceLinkCard({ sessionEmail }: BinanceLinkCardProps) 
         <div className="text-xs cp-subtle">Loading current link…</div>
       ) : null}
 
-      {state.linked ? (
+      {state.signedOut ? (
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <span className="cp-subtle">Sign in to link your Binance account.</span>
+          <a className="btn btn-emerald text-xs" href="/auth">
+            Sign in
+          </a>
+        </div>
+      ) : state.linked ? (
         <div className="flex flex-wrap items-center gap-3 text-xs">
           <span className="cp-pill-emerald">
             Linked {state.keyHint ? `(${state.keyHint})` : ""}

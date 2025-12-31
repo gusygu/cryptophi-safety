@@ -1,5 +1,5 @@
 // src/core/features/str-aux/sampling/types.ts
-export type SamplingWindowKey = "30m" | "1h" | "3h";
+export type SamplingWindowKey = "40m" | "1h" | "3h";
 
 export type SamplingHealthStatus = "ok" | "warn" | "error";
 
